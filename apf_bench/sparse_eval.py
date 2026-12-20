@@ -50,6 +50,9 @@ HISTORY = {"prev_step", "prev_step_fullobs", "ema_0.5", "h2o_cumulative", "legac
 # and prev_step is the cost of the observation feedback loop.
 
 _CTRL: Optional["SparseController"] = None
+_PREFILL_SEED: Optional[Dict[int, np.ndarray]] = None   # layer -> [Hkv, nb] while prefill is recorded
+SEED_WINDOW = 16                                          # last prompt tokens whose attention seeds history
+_SEED_BLOCK_SIZE = 16
 
 
 def _pad(x: np.ndarray, nb: int) -> np.ndarray:
@@ -61,7 +64,8 @@ def _pad(x: np.ndarray, nb: int) -> np.ndarray:
 
 class SparseController:
     def __init__(self, policy: str, budget: float, lookahead: int, granularity: str,
-                 n_layers: int, n_kv: int, block_size: int, max_blocks: int, keep_recent: int = 1):
+                 n_layers: int, n_kv: int, block_size: int, max_blocks: int, keep_recent: int = 1,
+                 seed: Optional[np.ndarray] = None):
         self.policy, self.budget, self.d = policy, budget, lookahead
         self.gran, self.L, self.H, self.bs = granularity, n_layers, n_kv, block_size
         self.B, self.keep_recent = max_blocks, keep_recent
@@ -76,6 +80,10 @@ class SparseController:
         self.ema: List[np.ndarray] = []
         self.cum: List[np.ndarray] = []
         self.legacy_pred: List[np.ndarray] = []
+        # Prefill attention ([L, H, B]); dense, so observing it costs nothing extra.
+        # It stands in for history before the first decode step (as H2O / SnapKV do).
+        self.seed = seed
+        self.legacy_seed = None
         if policy == "legacy_apf":
             import os
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,13 +91,17 @@ class SparseController:
             from policies.speculative_prefetcher import AttentionPatternForecaster
             np.random.seed(0)
             self.apf = AttentionPatternForecaster(request_id=0, block_ids=list(range(max_blocks)))
+            if seed is not None:
+                self.legacy_seed = self.apf.observe(seed.mean(axis=(0, 1))).predicted_attention
 
     # -- step bookkeeping ----------------------------------------------------
     def end_step(self):
         o = self.cur.copy()
         self.obs.append(o)
-        self.ema.append(0.5 * o + 0.5 * self.ema[-1] if self.ema else o)
-        self.cum.append(o + self.cum[-1] if self.cum else o)
+        prev_ema = self.ema[-1] if self.ema else self.seed
+        prev_cum = self.cum[-1] if self.cum else self.seed
+        self.ema.append(o if prev_ema is None else 0.5 * o + 0.5 * prev_ema)
+        self.cum.append(o if prev_cum is None else o + prev_cum)
         if self.policy == "legacy_apf":
             self.legacy_pred.append(self.apf.observe(o.mean(axis=(0, 1))).predicted_attention)
         self.obs_true.append(self.cur_true.copy())
@@ -105,13 +117,16 @@ class SparseController:
     # -- scoring ---------------------------------------------------------------
     def _history(self, layer: int, nb: int) -> Optional[np.ndarray]:
         s = self.t - self.d
-        if s < 0:
-            return None
+        if self.policy == "legacy_apf":
+            pred = self.legacy_pred[s] if s >= 0 else self.legacy_seed
+            return None if pred is None else np.broadcast_to(_pad(pred, nb), (self.H, nb))
         src = {"prev_step": self.obs, "prev_step_fullobs": self.obs_true,
                "ema_0.5": self.ema, "h2o_cumulative": self.cum}.get(self.policy)
-        if self.policy == "legacy_apf":
-            return np.broadcast_to(_pad(self.legacy_pred[s], nb), (self.H, nb))
-        x = src[s]
+        if src is None:
+            return None
+        x = src[s] if s >= 0 else self.seed
+        if x is None:
+            return None
         x = x.mean(axis=(0, 1), keepdims=True)[0] if self.gran == "block" else x[layer]
         return np.broadcast_to(_pad(x, nb), (self.H, nb))
 
@@ -137,6 +152,8 @@ class SparseController:
             if layer == 0 or prev is None:          # no previous layer: reuse last step's layer-0 attention
                 if self.obs:
                     return _pad(self.obs[-1][layer], nb)
+                if self.seed is not None:
+                    return _pad(self.seed[layer], nb)
                 return np.broadcast_to(_recency_prior(nb, nb), (self.H, nb))
             h_prev, (cos, sin) = prev
             rope = sys.modules[type(module).__module__].apply_rotary_pos_emb
@@ -168,6 +185,8 @@ def _block_mass(probs, n_kv, g, bs, nb):
 def _sparse_attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, **kwargs):
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
+    if _PREFILL_SEED is not None and query.shape[2] > 1:
+        _record_prefill_seed(module, query, key, scaling if scaling is not None else module.scaling)
     c = _CTRL
     if c is None or not c.active or query.shape[2] != 1 or c.policy == "dense":
         return sdpa_attention_forward(module, query, key, value, attention_mask,
@@ -190,6 +209,21 @@ def _sparse_attention(module, query, key, value, attention_mask, dropout=0.0, sc
     out = torch.einsum("hn,hnd->hd", probs, vr)          # [Hq, D]
     c.cur[layer, :, :nb] = _block_mass(probs, n_kv, g, c.bs, nb).numpy()
     return out.to(query.dtype)[None, None], None         # [1, 1, Hq, D]
+
+
+@torch.no_grad()
+def _record_prefill_seed(module, query, key, scaling, window: int = SEED_WINDOW):
+    """Block mass of the last ``window`` prompt queries (SnapKV's observation window)."""
+    g = module.num_key_value_groups
+    k = key[0].float()
+    n_kv, n, _ = k.shape
+    w = min(window, query.shape[2])
+    q = query[0, :, -w:, :].float()                                # [Hq, w, D]
+    logits = torch.einsum("hnd,hwd->hwn", k.repeat_interleave(g, 0), q) * scaling
+    pos = torch.arange(n)[None, :] > (n - w + torch.arange(w))[:, None]   # causal
+    probs = torch.softmax(logits.masked_fill(pos[None], float("-inf")), -1).mean(1)
+    nb = math.ceil(n / _SEED_BLOCK_SIZE)
+    _PREFILL_SEED[module.layer_idx] = _block_mass(probs, n_kv, g, _SEED_BLOCK_SIZE, nb).numpy()
 
 
 def _register():
@@ -249,10 +283,15 @@ def main(argv=None):
     ap.add_argument("--no-stop-on-answer", action="store_true")
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--start", type=int, default=0, help="first sample index (to resume a run)")
+    ap.add_argument("--no-prefill-seed", action="store_true",
+                    help="history predictors start empty instead of from prefill attention")
     ap.add_argument("--dtype", default="float32")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
+    global _PREFILL_SEED, _SEED_BLOCK_SIZE
+    _SEED_BLOCK_SIZE = a.block_size
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
     _register()
@@ -265,20 +304,30 @@ def main(argv=None):
 
     rows = []
     for wl in a.workload or ["niah_single"]:
-        for i in range(a.samples):
+        for i in range(a.start, a.start + a.samples):
             prompt = WORKLOADS[wl](tok, a.ctx, random.Random(f"{a.seed}-{wl}-{i}"))
             ids = tok.apply_chat_template([{"role": "user", "content": prompt.text}], add_generation_prompt=True,
                                           return_tensors="pt", return_dict=True)["input_ids"].to(a.device)
             t0 = time.time()
-            with torch.no_grad():
-                out = model(input_ids=ids, use_cache=True)
+            _PREFILL_SEED = None if a.no_prefill_seed else {}
+            try:
+                with torch.no_grad():
+                    out = model(input_ids=ids, use_cache=True)
+                seed_by_layer, _PREFILL_SEED = _PREFILL_SEED, None
+            finally:
+                _PREFILL_SEED = None
             base_cache, first = _cache_of(out), int(out.logits[0, -1].argmax())
             plen, mb = ids.shape[1], math.ceil((ids.shape[1] + a.max_new + 1) / a.block_size)
+            seed = None
+            if seed_by_layer:
+                seed = np.zeros((cfg.num_hidden_layers, cfg.num_key_value_heads, mb), np.float32)
+                for layer, sm in seed_by_layer.items():
+                    seed[layer, :, :sm.shape[-1]] = sm
             dense_gen = None
             for pol in policies:
                 for b in ([1.0] if pol == "dense" else a.budgets):
                     ctrl = SparseController(pol, b, a.lookahead, a.granularity, cfg.num_hidden_layers,
-                                            cfg.num_key_value_heads, a.block_size, mb)
+                                            cfg.num_key_value_heads, a.block_size, mb, seed=seed)
                     hooks = [m.register_forward_pre_hook(ctrl.pre_attn_hook, with_kwargs=True) for m in attn_mods]
                     try:
                         gen = decode(model, tok, ctrl, copy.deepcopy(base_cache), first, prompt.answers,
@@ -297,18 +346,18 @@ def main(argv=None):
             done = [r for r in rows if r["workload"] == wl and r["sample"] == i]
             print(f"{wl}#{i} ({plen} tok, {time.time() - t0:.0f}s): "
                   + " ".join(f"{r['policy']}@{r['budget']:g}={'Y' if r['correct'] else 'n'}" for r in done), flush=True)
+            if a.out:                                   # save after every prompt
+                with open(a.out, "w") as f:
+                    json.dump({"args": vars(a), "model": a.model, "rows": rows}, f, indent=1)
 
     _report(rows, a)
-    if a.out:
-        with open(a.out, "w") as f:
-            json.dump({"args": vars(a), "model": a.model, "rows": rows}, f, indent=1)
 
 
 def _report(rows, a):
     dense_ok = {(r["workload"], r["sample"]) for r in rows if r["policy"] == "dense" and r["correct"]}
     n_prompts = len({(r["workload"], r["sample"]) for r in rows})
     print(f"\n# Sparse-decode accuracy | {a.model} | ctx≈{a.ctx} | {n_prompts} prompts "
-          f"| granularity={a.granularity} | lookahead={a.lookahead} | dense solved {len(dense_ok)}/{n_prompts}")
+          f"| granularity={a.granularity} | lookahead={a.lookahead} | prefill seed={not a.no_prefill_seed} | dense solved {len(dense_ok)}/{n_prompts}")
     print("# cell = accuracy / retention on dense-solved | token agreement with dense\n")
     budgets = a.budgets
     print("| policy | " + " | ".join(f"budget {b:.0%}" for b in budgets) + " |")

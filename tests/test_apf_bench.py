@@ -96,6 +96,18 @@ class TestSparseController(unittest.TestCase):
         self.assertEqual(h.shape, (2, 10))
         self.assertTrue((h[:, 3] == 1.0).all() and h[:, 8:].sum() == 0)
 
+    def test_prefill_seed_used_before_first_step(self):
+        from apf_bench.sparse_eval import SparseController
+        seed = np.zeros((2, 2, 12), np.float32)
+        seed[:, :, 6] = 1.0                              # needle seen during prefill
+        for pol in ("prev_step", "h2o_cumulative", "ema_0.5"):
+            c = SparseController(pol, 0.25, 1, "head", 2, 2, 16, 12, seed=seed)
+            keep = c.keep_mask(c._history(0, 8), 8)
+            self.assertTrue(keep[:, 6].all(), pol)
+        c = SparseController("h2o_cumulative", 0.25, 1, "head", 2, 2, 16, 12, seed=seed)
+        c.end_step()                                     # a step that attended nowhere
+        self.assertTrue((c._history(0, 8)[:, 6] == 1.0).all())   # seed persists in the accumulator
+
     def test_block_granularity_shared_across_layers(self):
         c = self._ctrl(gran="block")
         c.cur[0, 0, 2] = 1.0

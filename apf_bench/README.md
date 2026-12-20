@@ -68,7 +68,8 @@ Mass recall only estimates the error. `sparse_eval.py` measures the outcome dire
 1. Prefill is dense and runs once per prompt. Its KV cache is copied for each configuration.
 2. During greedy decoding, each (layer, KV head) attends only to the top-*k* blocks its predictor chose. The block being written is always kept.
 3. Predictors run **online**. History-based predictors only see the attention the sparse model actually computed, so a block that is dropped once is never observed again.
-4. `prev_step_fullobs` is a diagnostic. It is given the dense attention of earlier steps, which a real sparse system never computes. The gap between it and `prev_step` measures what that feedback loop costs.
+4. History predictors are **seeded from prefill attention**: the block mass of the last 16 prompt queries, as in SnapKV's observation window. Prefill is dense, so recording it costs nothing extra. `--no-prefill-seed` turns this off. Without the seed, history predictors fall back to sink+window at step 0 and can never discover a block in the middle of the context.
+5. `prev_step_fullobs` is a diagnostic. It is given the dense attention of earlier steps, which a real sparse system never computes. The gap between it and `prev_step` measures what that feedback loop costs.
 
 Three numbers are reported per cell:
 * task accuracy
