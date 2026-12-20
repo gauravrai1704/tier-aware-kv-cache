@@ -33,3 +33,7 @@ Thumbs.db
 *.pth
 *.bin
 *.safetensors
+
+# APF-Bench traces / results
+traces/
+*.npz

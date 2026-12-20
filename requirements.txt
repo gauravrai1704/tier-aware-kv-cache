@@ -3,6 +3,7 @@
 torch>=2.1.0
 transformers>=4.36.0
 accelerate>=0.25.0
+datasets>=2.18.0          # APF-Bench haystack text (WikiText-103)
 
 # API layer
 fastapi>=0.109.0
