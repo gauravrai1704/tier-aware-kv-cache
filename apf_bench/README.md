@@ -14,6 +14,8 @@ predictors.py   oracle, StreamingLLM sink+window, previous step, EMA, H2O,
              speculation, Quest
 evaluate.py  replay every trace through every predictor at several GPU budgets,
              lookaheads and selection granularities
+sparse_eval.py  decode with attention restricted to each predictor's blocks,
+             with predictors running online, and score the task answers
 ```
 
 The hook only observes. After recording, it calls the stock SDPA kernel, so the text the model generates (and whether it solved the task) is unchanged. Each trace stores the generation and a `correct` flag.
@@ -59,6 +61,27 @@ On a GPU, pass `--device cuda --dtype bfloat16` and a larger model, such as `met
 
 Any decoder model whose attention module exposes `q_proj`, `layer_idx`, `head_dim` and `num_key_value_groups` works. That covers the Llama, Mistral and Qwen2 families in `transformers` ≥ 5.
 
+## Task accuracy under sparse attention (`sparse_eval.py`)
+
+Mass recall only estimates the error. `sparse_eval.py` measures the outcome directly:
+
+1. Prefill is dense and runs once per prompt. Its KV cache is copied for each configuration.
+2. During greedy decoding, each (layer, KV head) attends only to the top-*k* blocks its predictor chose. The block being written is always kept.
+3. Predictors run **online**. History-based predictors only see the attention the sparse model actually computed, so a block that is dropped once is never observed again.
+4. `prev_step_fullobs` is a diagnostic. It is given the dense attention of earlier steps, which a real sparse system never computes. The gap between it and `prev_step` measures what that feedback loop costs.
+
+Three numbers are reported per cell:
+* task accuracy
+* retention: accuracy on the prompts the dense model solved
+* token agreement with the dense generation
+
+```bash
+python -m apf_bench.sparse_eval --workload niah_single --workload niah_multikey \
+    --ctx 4096 --samples 6 --budgets 0.02 0.05 0.1 --max-new 40 --out sparse.json
+# one block set shared by all layers/heads (the PACT-KV design), history predictors only:
+python -m apf_bench.sparse_eval ... --granularity block
+```
+
 ## Workloads (`workloads.py`)
 All haystacks are real WikiText-103 text. The needle tasks follow the RULER recipe but are generated locally.
 
@@ -69,5 +92,5 @@ All haystacks are real WikiText-103 text. The needle tasks follow the RULER reci
 ## Known limitations (next steps)
 * Prefill attention is not recorded, so H2O's accumulator starts at decode.
 * `xlayer` uses full keys. It is therefore an upper bound for InfiniGen, which uses partial channels and skewed weights.
-* Mass recall estimates the sparse-attention error but is not task accuracy. The next step is to run the model with attention **restricted** to each predictor's selection and score RULER/LongBench answers directly.
+* `sparse_eval.py` uses its own decode attention in PyTorch, which is correct but slow. It measures accuracy only, never latency.
 * Single request only. PCIe contention between requests belongs in the real-system phase, not here.

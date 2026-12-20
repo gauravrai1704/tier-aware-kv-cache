@@ -76,5 +76,33 @@ class TestLegacyAPFAccuracyBookkeeping(unittest.TestCase):
         self.assertGreaterEqual(acc, 0.0)
 
 
+class TestSparseController(unittest.TestCase):
+    def _ctrl(self, policy="prev_step", gran="head", budget=0.25):
+        from apf_bench.sparse_eval import SparseController
+        return SparseController(policy, budget, 1, gran, n_layers=2, n_kv=2, block_size=16, max_blocks=12)
+
+    def test_keep_mask_size_and_tail(self):
+        c = self._ctrl()
+        m = c.keep_mask(np.random.default_rng(0).random((2, 8)), 8)
+        self.assertTrue((m.sum(-1) == 2).all())          # ceil(0.25 * 8)
+        self.assertTrue(m[:, -1].all())                  # current block always kept
+
+    def test_history_uses_only_observed_steps(self):
+        c = self._ctrl()
+        self.assertIsNone(c._history(0, 8))              # nothing observed yet
+        c.cur[0, :, 3] = 1.0
+        c.end_step()
+        h = c._history(0, 10)
+        self.assertEqual(h.shape, (2, 10))
+        self.assertTrue((h[:, 3] == 1.0).all() and h[:, 8:].sum() == 0)
+
+    def test_block_granularity_shared_across_layers(self):
+        c = self._ctrl(gran="block")
+        c.cur[0, 0, 2] = 1.0
+        c.cur[1, 1, 5] = 1.0
+        c.end_step()
+        np.testing.assert_allclose(c._history(0, 8), c._history(1, 8))
+
+
 if __name__ == "__main__":
     unittest.main()
