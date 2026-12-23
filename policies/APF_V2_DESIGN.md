@@ -41,6 +41,41 @@ decode step t, layer l:
 
 What is new is combining sparse-observed history with sketch speculation, specifically so that the feedback loop can't lose a block for good, and evaluating it by task accuracy under sparse decoding.
 
+## First measurements (Qwen2.5-0.5B-Instruct, CPU, needle tasks at about 4.2K tokens)
+
+Cells are prompts answered correctly with decode attention restricted to the selected blocks. The dense model solves all of them. Prefill is dense. Design choices were made on a **dev set** (seed 1, 6 prompts) and then measured once on a **held-out set** (seed 0, 12 prompts).
+
+**Held-out, 12 prompts** (baseline rows come from the earlier run on the same prompts):
+
+| policy | resident besides selected blocks | 2% | 5% | 10% |
+|---|---|---|---|---|
+| oracle top-k | (not realisable) | 12 | 12 | 12 |
+| EMA, prefill-seeded | none | 1 | 10 | 12 |
+| Quest | min/max keys (12.5% of KV at D=64) | 3 | 7 | 12 |
+| one-layer speculation, full keys | all keys (50% of KV) | 9 | 11 | 12 |
+| **APF v2, full keys** | all keys (50%) | 8 | 11 | 12 |
+| **APF v2, r = 32 sketch** | 32/64 channels (25%) | **11** | **12** | **12** |
+| APF v2, r = 16 sketch | 16/64 channels (12.5%) | 1 | 7 | 11 |
+| ablation: speculation only | all keys (50%) | 8 | 11 | 11 |
+| ablation: max-combination | all keys (50%) | 6 | 12 | 12 |
+
+**Key-sketch top-k recall** (real queries, dev prompts; `apf_bench/sketch_quality.py`):
+
+| sketch | r=8 | r=16 | r=32 |
+|---|---|---|---|
+| top-|K| channels | 0.50 | 0.65 | 0.80 |
+| RoPE pairs by E\|q\|·E\|k\| (used) | 0.60 | 0.71 | 0.85 |
+| PCA of keys | 0.57 | 0.67 | 0.78 |
+| query-weighted PCA | 0.61 | 0.70 | 0.82 |
+
+**Reading these honestly.**
+- With 12 prompts, one prompt is 8 points. Differences of 1–3 prompts between the speculative variants are within noise.
+- The robust findings are these:
+  1. Seeded history plus speculation together are much stronger than history alone at small budgets.
+  2. Sketch quality is the bottleneck. On this model (head dim 64, 7 query heads per KV head) 16 channels are not enough, while 32 are.
+- The r = 32 sketch beating full keys is unexplained. It may be noise, or the sketch may act as a regulariser on the *predicted* query. It needs more prompts before it can be claimed.
+- Memory: the sketch is resident for every block. On 7–8B models (head dim 128) r = 32 costs 12.5% of the KV cache, and r = 16 costs 6.3%.
+
 ## Open questions (next experiments)
 1. Does the result hold on 7–8B models, at 16–32K contexts, and on RULER/LongBench? This needs a GPU.
 2. Should the sketch channels be chosen per head from the query/key product (as InfiniGen does), rather than from mean |K|?
