@@ -63,7 +63,7 @@ Cells are prompts answered correctly with decode attention restricted to the sel
 
 | sketch | r=8 | r=16 | r=32 |
 |---|---|---|---|
-| top-|K| channels | 0.50 | 0.65 | 0.80 |
+| top-\|K\| channels | 0.50 | 0.65 | 0.80 |
 | RoPE pairs by E\|q\|·E\|k\| (used) | 0.60 | 0.71 | 0.85 |
 | PCA of keys | 0.57 | 0.67 | 0.78 |
 | query-weighted PCA | 0.61 | 0.70 | 0.82 |
@@ -78,6 +78,6 @@ Cells are prompts answered correctly with decode attention restricted to the sel
 
 ## Open questions (next experiments)
 1. Does the result hold on 7–8B models, at 16–32K contexts, and on RULER/LongBench? This needs a GPU.
-2. Should the sketch channels be chosen per head from the query/key product (as InfiniGen does), rather than from mean |K|?
+2. Better sketches at small r: InfiniGen-style offline skewing of W_q/W_k, or a separate channel set per query group. Static per-KV-head channels must serve all 7 query heads of a group on this model.
 3. Learned combiner: a small model on features (spec, temp, age, layer, head type). It should be added only if it beats `max` on the dev set.
 4. Real transfers: pinned host KV, layer-wise async copies, and a measured stall breakdown. This is the real-system phase.
