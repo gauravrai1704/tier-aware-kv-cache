@@ -116,5 +116,56 @@ class TestSparseController(unittest.TestCase):
         np.testing.assert_allclose(c._history(0, 8), c._history(1, 8))
 
 
+class TestAPFv2(unittest.TestCase):
+    def _v2(self, **kw):
+        from policies.apf_v2 import APFv2, APFv2Config
+        return APFv2(APFv2Config(sketch_channels=None, **kw), n_layers=2, n_kv=2)
+
+    def test_budget_forced_and_union(self):
+        v2 = self._v2(combine="quota", spec_share=0.5)
+        nb, k = 20, 6
+        spec = np.zeros((2, nb), np.float32); spec[:, 9] = 1.0; spec[:, 10] = 0.5
+        temp = np.zeros((2, nb), np.float32); temp[:, 4] = 1.0; temp[:, 5] = 0.5
+        keep = v2.select(spec, temp, nb, k)
+        self.assertTrue((keep.sum(-1) == k).all())
+        self.assertTrue(keep[:, 0].all() and keep[:, -1].all())       # sink + current block
+        self.assertTrue(keep[:, [9, 10, 4, 5]].all())                 # both sources represented
+
+    def test_speculation_recovers_block_history_never_saw(self):
+        """The failure mode of history-only predictors: block 7 has no observed mass."""
+        v2 = self._v2()                                   # default max-combination
+        spec = np.zeros((2, 16), np.float32); spec[:, 7] = 1.0
+        keep = v2.select(spec, np.zeros((2, 16), np.float32), 16, 4)
+        self.assertTrue(keep[:, 7].all())
+
+    def test_rope_pairs_weighted_by_query(self):
+        from policies.apf_v2 import rope_pair_channels
+        imp = np.ones((1, 8), np.float32); imp[0, 1] = 5.0; imp[0, 5] = 5.0
+        self.assertEqual(rope_pair_channels(imp, 2).tolist(), [[1, 5]])
+        self.assertEqual(rope_pair_channels(imp, 4).shape, (1, 4))
+
+    def test_seed_and_ema(self):
+        from policies.apf_v2 import APFv2, APFv2Config
+        seed = np.zeros((2, 2, 8), np.float32); seed[:, :, 3] = 1.0
+        v2 = APFv2(APFv2Config(sketch_channels=None, ema_alpha=0.5), 2, 2, seed=seed)
+        self.assertEqual(v2.temporal(0, 10)[0, 3], 1.0)
+        v2.observe(0, np.zeros((2, 10), np.float32)); v2.end_step()
+        self.assertAlmostEqual(float(v2.temporal(0, 10)[0, 3]), 0.5)
+
+    def test_sketch_channels_and_speculation(self):
+        import torch
+        from policies.apf_v2 import APFv2, APFv2Config
+        D, N, g = 8, 64, 2
+        kam = {1: np.tile(np.arange(D, dtype=np.float32), (2, 1))}   # pair (3, 7) largest
+        v2 = APFv2(APFv2Config(sketch_channels=2), 2, 2, key_abs_mean=kam)
+        self.assertEqual(sorted(v2.channels[1][0].tolist()), [3, 7])   # a whole RoPE pair
+        keys = torch.zeros(2, N, D); keys[:, 40, 7] = 10.0                # needle in block 2
+        q = torch.zeros(2 * g, D); q[:, 7] = 1.0
+        mass = v2.speculate(1, q, keys, g, 1.0)
+        self.assertEqual(mass.shape, (2, 4))
+        self.assertTrue((mass.argmax(-1) == 2).all())
+        self.assertAlmostEqual(v2.sketch_bytes_fraction(128), 2 / 256)
+
+
 if __name__ == "__main__":
     unittest.main()

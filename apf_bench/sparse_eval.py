@@ -40,10 +40,20 @@ import numpy as np
 import torch
 
 from apf_bench.predictors import _recency_prior
+from policies.apf_v2 import APFv2, APFv2Config
 from apf_bench.workloads import WORKLOADS
 
 POLICIES = ["dense", "oracle", "sink_window", "prev_step", "prev_step_fullobs", "ema_0.5", "h2o_cumulative",
-            "legacy_apf", "xlayer_speculation", "quest"]
+            "legacy_apf", "xlayer_speculation", "quest",
+            "apf_v2", "apf_v2_r32", "apf_v2_r16", "apf_v2_r8", "apf_v2_spec_only", "apf_v2_max"]
+# APF v2 variants (policies/apf_v2.py):
+#   apf_v2            full keys for speculation (upper bound of the design)
+#   apf_v2_r32/16/8   32 / 16 / 8 key channels per head kept resident as a sketch
+#   apf_v2_spec_only  ablation: whole free budget to speculation, no temporal part
+#   apf_v2_max        ablation: max(spec, temporal) ranking instead of the slot split
+V2_CONFIGS = {"apf_v2": dict(sketch_channels=None), "apf_v2_r32": dict(sketch_channels=32), "apf_v2_r16": dict(sketch_channels=16),
+              "apf_v2_r8": dict(sketch_channels=8), "apf_v2_spec_only": dict(sketch_channels=None, spec_share=1.0),
+              "apf_v2_max": dict(sketch_channels=None, combine="max")}
 HISTORY = {"prev_step", "prev_step_fullobs", "ema_0.5", "h2o_cumulative", "legacy_apf", "sink_window"}
 # prev_step_fullobs is a diagnostic, not a realisable policy: its history is the *dense*
 # attention of earlier steps, which a sparse system never computes. The gap between it
@@ -51,6 +61,8 @@ HISTORY = {"prev_step", "prev_step_fullobs", "ema_0.5", "h2o_cumulative", "legac
 
 _CTRL: Optional["SparseController"] = None
 _PREFILL_SEED: Optional[Dict[int, np.ndarray]] = None   # layer -> [Hkv, nb] while prefill is recorded
+_PREFILL_KABS: Dict[int, np.ndarray] = {}                 # layer -> [Hkv, D] mean |K| over the prompt
+_PREFILL_QABS: Dict[int, np.ndarray] = {}                 # layer -> [Hkv, D] mean |Q| of the seed window
 SEED_WINDOW = 16                                          # last prompt tokens whose attention seeds history
 _SEED_BLOCK_SIZE = 16
 
@@ -65,7 +77,8 @@ def _pad(x: np.ndarray, nb: int) -> np.ndarray:
 class SparseController:
     def __init__(self, policy: str, budget: float, lookahead: int, granularity: str,
                  n_layers: int, n_kv: int, block_size: int, max_blocks: int, keep_recent: int = 1,
-                 seed: Optional[np.ndarray] = None):
+                 seed: Optional[np.ndarray] = None, key_abs_mean: Optional[Dict[int, np.ndarray]] = None,
+                 query_abs_mean: Optional[Dict[int, np.ndarray]] = None):
         self.policy, self.budget, self.d = policy, budget, lookahead
         self.gran, self.L, self.H, self.bs = granularity, n_layers, n_kv, block_size
         self.B, self.keep_recent = max_blocks, keep_recent
@@ -84,6 +97,11 @@ class SparseController:
         # It stands in for history before the first decode step (as H2O / SnapKV do).
         self.seed = seed
         self.legacy_seed = None
+        self.v2 = None
+        if policy in V2_CONFIGS:
+            cfg = APFv2Config(block_size=block_size, keep_recent=keep_recent, **V2_CONFIGS[policy])
+            self.v2 = APFv2(cfg, n_layers, n_kv, seed=seed, key_abs_mean=key_abs_mean,
+                            query_abs_mean=query_abs_mean)
         if policy == "legacy_apf":
             import os
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -105,6 +123,8 @@ class SparseController:
         if self.policy == "legacy_apf":
             self.legacy_pred.append(self.apf.observe(o.mean(axis=(0, 1))).predicted_attention)
         self.obs_true.append(self.cur_true.copy())
+        if self.v2 is not None:
+            self.v2.end_step()
         self.cur = np.zeros_like(self.cur)
         self.cur_true = np.zeros_like(self.cur_true)
         self.t += 1
@@ -147,6 +167,11 @@ class SparseController:
             kmin, kmax = kb.amin(2).repeat_interleave(g, 0), kb.amax(2).repeat_interleave(g, 0)
             ub = torch.maximum(q[:, None] * kmin, q[:, None] * kmax).sum(-1)
             return ub.view(n_kv, g, nb).amax(1).numpy()
+        if self.v2 is not None:
+            qp = self._predicted_query(module, layer)
+            spec = self.v2.speculate(layer, qp, k, g, scaling) if qp is not None else None
+            kk = max(1, min(nb, math.ceil(self.budget * nb)))
+            return self.v2.select(spec, self.v2.temporal(layer, nb), nb, kk)    # bool mask
         if p == "xlayer_speculation":
             prev = self.attn_inputs.get(layer - 1)
             if layer == 0 or prev is None:          # no previous layer: reuse last step's layer-0 attention
@@ -155,17 +180,26 @@ class SparseController:
                 if self.seed is not None:
                     return _pad(self.seed[layer], nb)
                 return np.broadcast_to(_recency_prior(nb, nb), (self.H, nb))
-            h_prev, (cos, sin) = prev
-            rope = sys.modules[type(module).__module__].apply_rotary_pos_emb
-            qp = module.q_proj(h_prev).view(1, 1, -1, module.head_dim).transpose(1, 2)
-            qp, _ = rope(qp, qp, cos, sin)
-            qp = qp[0, :, 0, :].float()
+            qp = self._predicted_query(module, layer)
             kr = k.repeat_interleave(g, 0)
             pp = torch.softmax(torch.einsum("hnd,hd->hn", kr, qp) * scaling, -1)
             return _block_mass(pp, self.H, g, self.bs, nb).numpy()
         raise ValueError(p)
 
+    def _predicted_query(self, module, layer) -> Optional[torch.Tensor]:
+        """Layer l's query from layer l-1's attention input (one layer of lead time)."""
+        prev = self.attn_inputs.get(layer - 1)
+        if layer == 0 or prev is None or prev[1] is None:
+            return None
+        h_prev, (cos, sin) = prev
+        rope = sys.modules[type(module).__module__].apply_rotary_pos_emb
+        qp = module.q_proj(h_prev).view(1, 1, -1, module.head_dim).transpose(1, 2)
+        qp, _ = rope(qp, qp, cos, sin)
+        return qp[0, :, 0, :].float()
+
     def keep_mask(self, scores: np.ndarray, nb: int) -> np.ndarray:
+        if isinstance(scores, np.ndarray) and scores.dtype == bool:
+            return scores
         k = max(1, min(nb, math.ceil(self.budget * nb)))
         s = np.nan_to_num(np.array(scores, np.float32), nan=-1e30, neginf=-1e30, posinf=1e30)
         if self.keep_recent:
@@ -208,6 +242,8 @@ def _sparse_attention(module, query, key, value, attention_mask, dropout=0.0, sc
     probs = torch.softmax(logits.masked_fill(~tok_keep, float("-inf")), -1)
     out = torch.einsum("hn,hnd->hd", probs, vr)          # [Hq, D]
     c.cur[layer, :, :nb] = _block_mass(probs, n_kv, g, c.bs, nb).numpy()
+    if c.v2 is not None:
+        c.v2.observe(layer, c.cur[layer, :, :nb])
     return out.to(query.dtype)[None, None], None         # [1, 1, Hq, D]
 
 
@@ -224,6 +260,8 @@ def _record_prefill_seed(module, query, key, scaling, window: int = SEED_WINDOW)
     probs = torch.softmax(logits.masked_fill(pos[None], float("-inf")), -1).mean(1)
     nb = math.ceil(n / _SEED_BLOCK_SIZE)
     _PREFILL_SEED[module.layer_idx] = _block_mass(probs, n_kv, g, _SEED_BLOCK_SIZE, nb).numpy()
+    _PREFILL_KABS[module.layer_idx] = k.abs().mean(1).numpy()
+    _PREFILL_QABS[module.layer_idx] = q.abs().mean(1).view(n_kv, g, -1).mean(1).numpy()
 
 
 def _register():
@@ -327,7 +365,9 @@ def main(argv=None):
             for pol in policies:
                 for b in ([1.0] if pol == "dense" else a.budgets):
                     ctrl = SparseController(pol, b, a.lookahead, a.granularity, cfg.num_hidden_layers,
-                                            cfg.num_key_value_heads, a.block_size, mb, seed=seed)
+                                            cfg.num_key_value_heads, a.block_size, mb, seed=seed,
+                                            key_abs_mean=dict(_PREFILL_KABS),
+                                            query_abs_mean=dict(_PREFILL_QABS))
                     hooks = [m.register_forward_pre_hook(ctrl.pre_attn_hook, with_kwargs=True) for m in attn_mods]
                     try:
                         gen = decode(model, tok, ctrl, copy.deepcopy(base_cache), first, prompt.answers,
