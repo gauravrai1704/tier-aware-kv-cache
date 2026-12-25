@@ -26,7 +26,11 @@ machine it runs on. There is no simulated latency anywhere.
 |---|---|
 | `runtime.py` | Block pools, the HF cache layer, decode attention over both tiers, the one-layer-ahead prefetcher, counters |
 | `residency.py` | Which blocks stay in T1: `lru`, `aol` (ICDCIT PACT-KV, published constants), `pac` (PACT, ASPLOS'26, mapped to KV blocks), `apf` (APF v2 prediction) |
-| `bench.py` | End-to-end benchmark: answer accuracy plus hit rate, misses, PCIe bytes/token, prefetch precision, TTFT/TPOT, peak memory |
+| `baselines.py` | InfiniGen, Quest, ArkVale, ShadowKV re-implemented on the same data plane (same budget, T1 pool and byte accounting) |
+| `datasets.py` | RULER (samples from NVIDIA's own generator) and LongBench (official prompts, truncation, metrics) |
+| `bench.py` | End-to-end benchmark: task score plus hit rate, stalls, PCIe bytes/token, prefetch precision, TTFT/TPOT, peak memory; `hf_offload` = transformers' offloaded cache (industry baseline) |
+| `../scripts/prepare_datasets.sh` | Builds RULER (13 tasks, per model and length) and LongBench with their official code |
+| `../scripts/vllm_serving.py` | Client for a running vLLM server (with or without KV offloading): throughput/TTFT/TPOT/score at concurrency 1-16 |
 | `../policies/apf_v2.py` | The APF v2 predictor (also used by `apf_bench/`) |
 | `../scripts/run_lab_gpu.sh` | The full GPU evaluation, one command |
 
@@ -42,6 +46,21 @@ machine it runs on. There is no simulated latency anywhere.
 
 Config strings for `bench.py` are `mode:selector:residency:t1`. `t1` is in
 blocks per layer (`64`) or a share of the prompt (`0.06`).
+
+## Selectors
+
+| Selector | Query used | Prefetchable | T1 metadata (share of KV) | What crosses the link |
+|---|---|---|---|---|
+| `apf_v2` (ours) | layer l's query predicted at layer l-1, + temporal EMA | yes | key sketch r/2D (12.5% at D=128) | K+V of selected pages |
+| `apf_v2v` (ours) | predicted (for prefetch), then re-selected with the real query on the sketch | yes; only mispredictions stall | same as apf_v2 | K+V |
+| `infinigen` | predicted from layer l-1 with a skewed partial query/key | yes | partial keys 0.3D/2D = 15% | K+V |
+| `quest` | real query, page min/max bound | no (demand) | 2 vectors per page (1/bs) | K+V |
+| `arkvale` | real query, page cuboid digest | no (demand) | 1/bs | K+V |
+| `shadowkv` | real query, chunk landmarks | no (demand) | low-rank pre-RoPE K + landmarks (about 14%) | **V only** (K rebuilt) |
+| `ema` | history only | yes | none | K+V |
+| `oracle` | all keys (diagnostic, not realisable) | no | - | K+V |
+
+`--equal-memory` gives every configuration the same T1 bytes (KV pool + metadata).
 
 ## Running
 

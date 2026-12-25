@@ -37,3 +37,6 @@ Thumbs.db
 # APF-Bench traces / results
 traces/
 *.npz
+
+# benchmark data built by scripts/prepare_datasets.sh
+data/

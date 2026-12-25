@@ -27,8 +27,10 @@ Modes
 ``exact``   attention over all pages; output identical to an ordinary cache.
 ``sparse``  each (layer, KV head) attends to ``ceil(budget * n_blocks)``
             blocks (plus the sink and the current block) chosen by a selector:
-            ``apf_v2``, ``ema`` (history only), or ``oracle`` (diagnostic: it
-            reads every key, so a real system could not run it).
+            ``apf_v2``, ``ema`` (history only), the published baselines
+            ``infinigen``, ``quest``, ``arkvale``, ``shadowkv`` (tierkv/baselines.py),
+            or ``oracle`` (diagnostic: it reads every key, so a real system
+            could not run it).
 
 On a machine without a GPU both tiers are CPU memory. Correctness and all
 transfer and hit counters are real; times are not representative of PCIe.
@@ -53,9 +55,14 @@ if _ROOT not in sys.path:
 from transformers.cache_utils import Cache, CacheLayerMixin  # noqa: E402
 
 from policies.apf_v2 import APFv2, APFv2Config, block_mass  # noqa: E402
+from tierkv.baselines import BASELINES  # noqa: E402
 from tierkv.residency import RESIDENCY, APFResidency  # noqa: E402
 
 _ACTIVE: Optional["TieredKV"] = None
+# apf_v2:  select from the query predicted one layer early (prefetchable)
+# apf_v2v: predict-then-verify. Prefetch from the prediction, then re-select with the real query
+#          against the resident key sketch (compute only, no transfer); mispredicted pages are demand misses.
+APF_SELECTORS = ("apf_v2", "apf_v2v")
 SEED_WINDOW = 16
 
 
@@ -64,7 +71,7 @@ class TierConfig:
     t1_blocks: int                         # T1 capacity per layer, in blocks (all heads) of pages
     mode: str = "exact"                    # exact | sparse
     budget: float = 0.05                   # sparse: share of blocks each (layer, KV head) attends
-    selector: str = "apf_v2"               # sparse: apf_v2 | ema | oracle
+    selector: str = "apf_v2"               # sparse: apf_v2 | apf_v2v | ema | oracle | infinigen | quest | arkvale | shadowkv
     residency: str = "lru"                 # lru | aol | pac | apf
     page: str = "head"                     # head | block
     sketch_channels: int = 32              # APF v2 key sketch channels per head
@@ -210,10 +217,32 @@ class TieredKV:
         self.elt = torch.finfo(self.dtype).bits // 8
         self.page_bytes = 2 * self.hpu * cfg.block_size * self.d * self.elt
         self.block_bytes = self.page_bytes * self.G
-        self.uses_sketch = (cfg.mode == "sparse" and cfg.selector == "apf_v2") or cfg.residency == "apf"
+        self.uses_sketch = (cfg.mode == "sparse" and cfg.selector in APF_SELECTORS) or cfg.residency == "apf"
         self._hooks = [m.register_forward_pre_hook(self._pre_hook, with_kwargs=True) for m in self.attn]
+        inner = getattr(model, "model", model)
+        self.rotary = getattr(inner, "rotary_emb", None)
+        self.base = BASELINES[cfg.selector](self) if cfg.mode == "sparse" and cfg.selector in BASELINES else None
+        self._kpre: Dict[int, torch.Tensor] = {}
+        if self.base is not None and self.base.value_only:
+            for m in self.attn:
+                self._hooks.append(m.k_proj.register_forward_hook(self._kproj_hook(m.layer_idx)))
         self._kabs: Dict[int, np.ndarray] = {}
         self._qabs: Dict[int, np.ndarray] = {}
+
+    def _kproj_hook(self, layer):
+        def hook(mod, inp, out):
+            if _ACTIVE is self and out.shape[1] > 1:            # prefill only
+                self._kpre[layer] = out[0].detach()
+        return hook
+
+    def _force(self, sel: np.ndarray, nb: int) -> np.ndarray:
+        """Every selector gets the sink block and the block being written."""
+        out = np.zeros((self.n_kv, nb), bool)
+        w = min(nb, sel.shape[-1])
+        out[:, :w] = sel[:, :w]
+        out[:, 0] = True
+        out[:, nb - 1] = True
+        return out
 
     # -- lifecycle ------------------------------------------------------------------
     def close(self):
@@ -227,8 +256,10 @@ class TieredKV:
         t1_kv = self.L * self.cfg.t1_blocks * self.block_bytes
         n_tok = self.pools[0].length
         sketch = self.L * self.n_kv * n_tok * self.cfg.sketch_channels * self.elt if self.uses_sketch else 0
+        if self.base is not None:
+            sketch += self.base.metadata_bytes()
         full = self.L * self.pools[0].n_blocks * self.block_bytes
-        return {"t1_kv_MB": t1_kv / 2**20, "sketch_MB": sketch / 2**20, "full_kv_MB": full / 2**20}
+        return {"t1_kv_MB": t1_kv / 2**20, "meta_MB": sketch / 2**20, "full_kv_MB": full / 2**20}
 
     def _tail_pages(self, layer: int) -> Set[int]:
         b = self.pools[layer].length // self.cfg.block_size
@@ -278,6 +309,8 @@ class TieredKV:
         if p.sketch is not None:
             ch = self.apf.channels[layer].to(k.device)
             p.sketch[:, p.length] = torch.gather(k[0, :, 0], 1, ch).to(p.sketch.device, p.sketch.dtype)
+        if self.base is not None:
+            self.base.append(layer, k[0, :, 0], p.length)
         p.length += 1
 
     # -- T1 slot management ---------------------------------------------------------------
@@ -335,11 +368,13 @@ class TieredKV:
         self.pools[layer].seed = block_mass(probs.cpu(), n_kv, g, self.cfg.block_size, nb).numpy()
         self._kabs[layer] = k.abs().mean(1).cpu().numpy()
         self._qabs[layer] = q.abs().mean(1).view(n_kv, g, -1).mean(1).cpu().numpy()
+        if self.base is not None:
+            self.base.prefill(layer, query[0], key[0], self._kpre.pop(layer, None))
 
     def after_prefill(self):
         """Build APF v2 state and the key sketch; load T1 (phase-boundary restore)."""
         cfg, G = self.cfg, self.G
-        need_apf = (cfg.mode == "sparse" and cfg.selector in ("apf_v2", "ema")) or cfg.residency == "apf"
+        need_apf = (cfg.mode == "sparse" and cfg.selector in APF_SELECTORS + ("ema",)) or cfg.residency == "apf"
         if need_apf:
             seed = np.zeros((self.L, self.n_kv, self.max_blocks), np.float32)
             for l, p in enumerate(self.pools):
@@ -371,8 +406,17 @@ class TieredKV:
                 seen.add(u)
                 slot = p.free.pop()
                 p.slot_of[u] = slot
-                self._copy_in(l, u, slot, async_=False)
-                self.stats.fill_bytes += self.page_bytes
+                if self._value_only(u):
+                    p.t1_v[slot].copy_(p.t2_vp[u])
+                    p.t1_k[slot].copy_(self.base.rebuild_keys(l, np.array([u // G]), np.array([(u % G) * self.hpu]),
+                                                              self.hpu)[0])
+                    self.stats.fill_bytes += self.page_bytes // 2
+                else:
+                    self._copy_in(l, u, slot, async_=False)
+                    self.stats.fill_bytes += self.page_bytes
+
+    def _value_only(self, u: int) -> bool:
+        return self.base is not None and self.base.value_only and self.base.lowrank_block(u // self.G)
 
     # -- prediction / prefetch -------------------------------------------------------------
     def _pre_hook(self, module, args, kwargs):
@@ -396,12 +440,23 @@ class TieredKV:
     def plan(self, layer: int, src: Optional[int]):
         """Predict layer ``layer``'s pages from layer ``src``'s input and prefetch them."""
         cfg, p, G = self.cfg, self.pools[layer], self.G
-        if self.apf is None:
-            return
         n_tok = p.length + 1                         # the current token is appended when the layer runs
         nb = math.ceil(n_tok / cfg.block_size)
+        if self.base is not None:                    # published baselines
+            if not self.base.predictive or src is None:
+                return                               # selects with the real query: demand fetches only
+            qp = self._predicted_query(layer, src)
+            if qp is None:
+                return
+            k = max(1, min(nb, math.ceil(cfg.budget * nb)))
+            sel = self._force(self.base.select(layer, qp, nb, k, self.attn[layer].scaling), nb)
+            self.pending_sel[layer] = sel
+            self._prefetch(layer, set(self._pages_of(sel).tolist()), None)
+            return
+        if self.apf is None:
+            return
         spec = None
-        use_spec = cfg.selector == "apf_v2" if cfg.mode == "sparse" else cfg.residency == "apf"
+        use_spec = cfg.selector in APF_SELECTORS if cfg.mode == "sparse" else cfg.residency == "apf"
         if use_spec and src is not None and p.sketch is not None:
             qp = self._predicted_query(layer, src)
             if qp is not None:
@@ -421,11 +476,17 @@ class TieredKV:
         if isinstance(self.policy, APFResidency):
             self.policy.predicted[layer] = predicted
             self.policy.score[layer] = pscore
+        self._prefetch(layer, predicted, pscore)
+
+    def _prefetch(self, layer: int, predicted: Set[int], pscore: Optional[np.ndarray]):
+        cfg, p, G = self.cfg, self.pools[layer], self.G
         if not cfg.prefetch:
             return
         tail = self._tail_pages(layer)
         full_blocks = p.n_blocks
-        for u in sorted(predicted, key=lambda u: -pscore[u] if u < len(pscore) else 0.0):
+        order = sorted(predicted, key=lambda u: -pscore[u] if u < len(pscore) else 0.0) if pscore is not None \
+            else sorted(predicted)
+        for u in order:
             if u in p.slot_of or u in tail or u // G >= full_blocks:
                 continue
             slot = self._alloc(layer, protected=predicted)
@@ -451,15 +512,20 @@ class TieredKV:
         if cfg.mode == "exact":
             sel = np.ones((self.n_kv, nb), bool)
         else:
+            k = max(1, min(nb, math.ceil(cfg.budget * nb)))
             if cfg.selector == "oracle":
                 sel = self._oracle_selection(layer, q, scaling, nb)
             else:
                 sel = self.pending_sel.pop(layer, None)
-                if sel is None:                       # no plan yet: temporal only
-                    k = max(1, min(nb, math.ceil(cfg.budget * nb)))
+                if cfg.selector == "apf_v2v" and p.sketch is not None:           # verify with the real query
+                    spec = self.apf.speculate_sketch(layer, q.float(), p.sketch, n, g, scaling)
+                    spec = np.pad(spec, ((0, 0), (0, nb - spec.shape[-1])))
+                    sel = self.apf.select(spec, self.apf.temporal(layer, nb), nb, k)
+                elif sel is None and self.base is not None:   # demand selection with the real query
+                    sel = self.base.select(layer, q, nb, k, scaling)
+                elif sel is None:                     # no plan yet: temporal only
                     sel = self.apf.select(None, self.apf.temporal(layer, nb), nb, k)
-            sel = sel[:, :nb].copy()
-            sel[:, nb - 1] = True                     # the block being written
+            sel = self._force(sel, nb)
 
         # pages per group, laid out [G, kmax]
         grp = sel.reshape(G, hpu, nb).any(1)                                    # [G, nb]
@@ -493,19 +559,29 @@ class TieredKV:
         miss = np.flatnonzero(missed)
         if len(miss):                         # one batched synchronous copy through pinned staging
             m = len(miss)
-            idx = torch.from_numpy(pages[miss])
-            stk, stv = self.staging_k[:m], self.staging_v[:m]
-            torch.index_select(p.t2_kp, 0, idx, out=stk)
-            torch.index_select(p.t2_vp, 0, idx, out=stv)
-            fk = stk.to(cfg.t1_device) if self.cuda else stk.clone()     # a stall: synchronous
-            fv = stv.to(cfg.t1_device) if self.cuda else stv.clone()
+            mp = pages[miss]
+            vo = np.array([self._value_only(u) for u in mp.tolist()], bool)        # ShadowKV: values only
+            stv = self.staging_v[:m]
+            torch.index_select(p.t2_vp, 0, torch.from_numpy(mp), out=stv)
+            fv = stv.to(cfg.t1_device) if self.cuda else stv.clone()            # a stall: synchronous
+            fk = torch.empty_like(fv)
+            kx = np.flatnonzero(~vo)
+            if len(kx):
+                stk = self.staging_k[:len(kx)]
+                torch.index_select(p.t2_kp, 0, torch.from_numpy(mp[kx]), out=stk)
+                fk[torch.from_numpy(kx).to(fk.device)] = stk.to(cfg.t1_device) if self.cuda else stk.clone()
+            vx = np.flatnonzero(vo)
+            if len(vx):
+                fk[torch.from_numpy(vx).to(fk.device)] = self.base.rebuild_keys(
+                    layer, mp[vx] // G, (mp[vx] % G) * hpu, hpu)
             gi_t = torch.from_numpy(gi_idx[miss]).to(cfg.t1_device)
             ps_t = torch.from_numpy(pos[miss]).to(cfg.t1_device)
             K[gi_t, ps_t] = fk
             V[gi_t, ps_t] = fv
+            moved = (m - len(vx)) * self.page_bytes + len(vx) * (self.page_bytes // 2)
             st.misses += m
-            st.h2d_bytes += m * self.page_bytes
-            st.miss_bytes += m * self.page_bytes
+            st.h2d_bytes += moved
+            st.miss_bytes += moved
             for j, u in enumerate(pages[miss].tolist()):
                 if self.policy.admit(layer, u):
                     slot = self._alloc(layer, protected=needed)
