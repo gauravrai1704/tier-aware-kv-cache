@@ -33,7 +33,7 @@ SYSTEMS="hf_offload sparse:apf_v2:apf:0.06 sparse:apf_v2v:apf:0.06 sparse:infini
 if run check; then
   nvidia-smi | tee "$OUT/nvidia_smi.txt"
   $PY -c "import torch, transformers; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'transformers', transformers.__version__)" | tee "$OUT/versions.txt"
-  $PY -m unittest tests.test_tierkv tests.test_apf_bench 2>&1 | tee "$OUT/unittests.txt"
+  $PY -m unittest tests.test_tierkv tests.test_engine tests.test_apf_bench 2>&1 | tee "$OUT/unittests.txt"
   bench --model Qwen/Qwen2.5-0.5B-Instruct --workload niah_single --samples 2 --ctx 4096 \
       --configs exact:-:lru:0.25 exact:-:apf:0.25 hf_offload sparse:apf_v2:apf:0.06 sparse:shadowkv:lru:0.06 \
       sparse:infinigen:lru:0.06 --out "$OUT/check.json" | tee "$OUT/check.log"
@@ -100,7 +100,27 @@ if run sens; then
   done
 fi
 
-# 7. Predictor quality on recorded attention (APF-Bench).
+# 7. Concurrency: many requests share T1 and the PCIe link (multi-request engine, tierkv/engine.py).
+#    The first run has --check: every page read is compared with T2 on the GPU, where the
+#    grace-period and stream-order rules actually matter.
+if run serve; then
+  SV() { $PY -m tierkv.serve_bench --device cuda --dtype bfloat16 "$@"; }
+  SV --model Qwen/Qwen2.5-0.5B-Instruct $(ds Qwen2.5-0.5B-Instruct 4096 niah_single_1 vt) --samples 4 \
+      --concurrency 1 4 8 --configs sparse:apf_v2v:priority exact:-:priority --check \
+      --out "$OUT/serve_check.json" | tee "$OUT/serve_check.log"
+  for M in Qwen2.5-3B-Instruct Llama-3.2-3B-Instruct; do
+    HFM=$([ $M = Llama-3.2-3B-Instruct ] && echo meta-llama/$M || echo Qwen/$M)
+    SV --model $HFM $(ds $M 8192 $RULER_CORE) --samples 6 --concurrency 1 2 4 8 16 \
+        --configs sparse:apf_v2v:priority sparse:apf_v2v:fifo sparse:apf_v2:priority sparse:apf_v2v:priority:noshare \
+        --out "$OUT/serve_${M}.json" | tee "$OUT/serve_${M}.log"
+  done
+  # popular-document workload: each prompt submitted 4 times (prefix sharing)
+  SV --model Qwen/Qwen2.5-3B-Instruct $(ds Qwen2.5-3B-Instruct 8192 niah_multikey_2 qa_1) --samples 4 --repeat 4 \
+      --concurrency 4 8 16 --configs sparse:apf_v2v:priority sparse:apf_v2v:priority:noshare \
+      --out "$OUT/serve_repeat.json" | tee "$OUT/serve_repeat.log"
+fi
+
+# 8. Predictor quality on recorded attention (APF-Bench).
 if run traces; then
   $PY -m apf_bench.sparse_eval --model Qwen/Qwen2.5-3B-Instruct --device cuda --ctx 8192 --samples 10 \
       --budgets 0.02 0.05 0.1 --policies dense oracle ema_0.5 h2o_cumulative quest xlayer_speculation apf_v2 apf_v2_r32 \

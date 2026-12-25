@@ -602,7 +602,7 @@ class Engine:
         eos = set(eos if isinstance(eos, list) else [eos])
         queue = deque(sorted(requests, key=lambda q: q.arrival))
         active: List[Request] = []
-        t_start = time.perf_counter()
+        t_start = self.t_start = time.perf_counter()
         n_tokens = 0
         _rt._ACTIVE = self
         try:
@@ -657,15 +657,22 @@ class Engine:
                ("steps", "needed", "hits", "misses", "bypass", "late", "wait_s", "pf_issued", "pf_used",
                 "pf_wasted", "shared_blocks")}
         tok = max(agg["steps"], 1)
-        ttft = sorted(r.st["t_first"] - r.st["t_admit"] for r in requests)
+        def pct(xs, q):
+            xs = sorted(xs)
+            return xs[min(len(xs) - 1, int(q * len(xs)))] * 1e3 if xs else 0.0
+        ttft = [r.st["t_first"] - self.t_start for r in requests]           # includes queueing
+        ttft_admit = [r.st["t_first"] - r.st["t_admit"] for r in requests]  # prefill only
+        tpot = [(r.st["t_done"] - r.st["t_first"]) / r.st["steps"] for r in requests if r.st["steps"]]
         return {
             "requests": len(requests), "tokens": n_tokens, "wall_s": wall, "tok_per_s": n_tokens / wall,
-            "hit_rate": agg["hits"] / max(agg["needed"], 1),
+            "hit_rate": (agg["needed"] - agg["misses"] - agg["bypass"]) / max(agg["needed"], 1),   # already in T1
             "demand_per_token": agg["misses"] / tok, "bypass_per_token": agg["bypass"] / tok,
             "late_per_token": agg["late"] / tok, "wait_ms_per_token": agg["wait_s"] / tok * 1e3,
             "prefetch_precision": agg["pf_used"] / max(agg["pf_issued"], 1),
             "prefetch_wasted": agg["pf_wasted"], "shared_blocks": agg["shared_blocks"],
-            "ttft_ms_p50": ttft[len(ttft) // 2] * 1e3 if ttft else 0.0,
+            "ttft_ms_p50": pct(ttft, 0.5), "ttft_ms_p99": pct(ttft, 0.99),
+            "prefill_ms_p50": pct(ttft_admit, 0.5),
+            "tpot_ms_p50": pct(tpot, 0.5), "tpot_ms_p99": pct(tpot, 0.99),
             "evictions": sum(p.evictions for p in self.pools), "checks": self.checks,
             **{"link_" + k: v for k, v in self.link.stats.summary().items()},
         }
