@@ -25,6 +25,9 @@ machine it runs on. There is no simulated latency anywhere.
 | File | What it is |
 |---|---|
 | `runtime.py` | Block pools, the HF cache layer, decode attention over both tiers, the one-layer-ahead prefetcher, counters |
+| `engine.py` | Multi-request engine: continuous batching over one T1 pool per layer shared by all requests, prefix-shared T2 store, run-time checks (`check=True`) |
+| `pool.py` | The shared T1 slot pool: the verified tiering protocol (`../verification/`), with switches that plant each known bug |
+| `link.py` | The T2 -> T1 link: one worker thread issues every copy, demand misses ahead of prefetches, bounded in-flight window, stale prefetches dropped |
 | `residency.py` | Which blocks stay in T1: `lru`, `aol` (ICDCIT PACT-KV, published constants), `pac` (PACT, ASPLOS'26, mapped to KV blocks), `apf` (APF v2 prediction) |
 | `baselines.py` | InfiniGen, Quest, ArkVale, ShadowKV re-implemented on the same data plane (same budget, T1 pool and byte accounting) |
 | `datasets.py` | RULER (samples from NVIDIA's own generator) and LongBench (official prompts, truncation, metrics) |

@@ -33,3 +33,16 @@ for BUG in ${BUGS:-none BugPublishEarly BugToctou BugNoWait BugEagerReuse BugNoS
     echo "FAIL  $(grep -m1 -o 'Invariant [A-Za-z]* is violated\|Temporal properties were violated\|Deadlock reached' "out/$BUG.log")   (trace: out/$BUG.log)"
   fi
 done
+
+# The link scheduler's queue (LinkQueue.tla): liveness of escalation, per policy.
+for POL in fifo priority; do
+  for STAMP in FALSE TRUE; do
+    printf 'CONSTANTS\n  Jobs = {j1, j2}\n  Policy = "%s"\n  BugStamp = %s\n  MaxSeq = 4\nSPECIFICATION Spec\nINVARIANT NoOrphanWait\nPROPERTY WaitersServed\n' \
+      "$POL" "$STAMP" > "out/lq_${POL}_${STAMP}.cfg"
+    printf 'LinkQueue %-8s BugStamp=%-5s ' "$POL" "$STAMP"
+    java -cp "$JAR" tlc2.TLC -deadlock -noGenerateSpecTE -config "out/lq_${POL}_${STAMP}.cfg" \
+         -metadir "out/states_lq_${POL}_${STAMP}" LinkQueue.tla > "out/lq_${POL}_${STAMP}.log" 2>&1 || true
+    if grep -q "No error has been found" "out/lq_${POL}_${STAMP}.log"; then echo OK
+    else echo "FAIL  $(grep -m1 -o 'Invariant [A-Za-z]* is violated\|Temporal properties were violated' "out/lq_${POL}_${STAMP}.log")"; fi
+  done
+done
