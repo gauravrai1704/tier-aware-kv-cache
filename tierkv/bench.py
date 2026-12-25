@@ -39,14 +39,18 @@ from apf_bench.workloads import WORKLOADS
 from tierkv.runtime import TierConfig, generate_tiered, register
 
 
-def parse_config(s: str, n_prompt_blocks: int, budget: float, sketch: int, block_size: int) -> TierConfig:
+def parse_config(s: str, n_prompt_blocks: int, budget: float, sketch: int, block_size: int,
+                 equal_memory_head_dim: int = 0) -> TierConfig:
+    """``equal_memory_head_dim`` > 0: configurations without a key sketch get the sketch's bytes
+    (r / 2D of the KV) back as extra T1 blocks, so every configuration uses the same T1 memory."""
     parts = s.split(":")
     mode, selector, residency, t1 = parts[:4]
     page = parts[4] if len(parts) > 4 else "head"
     t1v = float(t1)
     t1_blocks = int(t1v) if t1v >= 1 else max(2, math.ceil(t1v * n_prompt_blocks))
-    if mode == "sparse":                         # T1 must at least hold one step's selection
-        t1_blocks = max(t1_blocks, 2)
+    uses_sketch = (mode == "sparse" and selector == "apf_v2") or residency == "apf"
+    if equal_memory_head_dim and not uses_sketch:
+        t1_blocks += math.ceil(n_prompt_blocks * sketch / (2 * equal_memory_head_dim))
     return TierConfig(t1_blocks=t1_blocks, mode=mode, budget=budget,
                       selector=selector if selector != "-" else "apf_v2",
                       residency=residency, page=page, sketch_channels=sketch, block_size=block_size)
@@ -108,6 +112,8 @@ def main(argv=None):
                                                      "sparse:apf_v2:apf:0.1", "sparse:apf_v2:lru:0.1",
                                                      "sparse:ema:lru:0.1", "sparse:oracle:lru:0.1"])
     ap.add_argument("--no-stop-on-answer", action="store_true")
+    ap.add_argument("--equal-memory", action="store_true",
+                    help="give configurations without a key sketch its memory as extra T1 KV blocks")
     ap.add_argument("--no-dense", action="store_true", help="skip the all-in-T1 reference")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
@@ -144,7 +150,8 @@ def main(argv=None):
                     rows.append({**base, "config": "dense", "oom": True, "correct": False, "agreement": 0.0})
                     print(f"[{w} #{i}] {ids.shape[1]} tok  dense: OOM", flush=True)
             for c in a.configs:
-                cfg = parse_config(c, nb, a.budget, a.sketch, a.block_size)
+                hd = getattr(model.config, "head_dim", None) or model.config.hidden_size // model.config.num_attention_heads
+                cfg = parse_config(c, nb, a.budget, a.sketch, a.block_size, hd if a.equal_memory else 0)
                 cfg.t1_device = a.device
                 _reset_peak(a.device)
                 try:

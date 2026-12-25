@@ -125,3 +125,16 @@ class TestResidency(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE, "transformers not available")
+class TestBenchConfig(unittest.TestCase):
+    def test_equal_memory_gives_sketch_bytes_to_sketchless_configs(self):
+        from tierkv.bench import parse_config
+        # 1000 prompt blocks, r = 32, D = 128: sketch = 32 / 256 = 12.5% of KV = 125 blocks
+        a = parse_config("sparse:apf_v2:apf:0.06", 1000, 0.05, 32, 16, 128)
+        b = parse_config("sparse:ema:lru:0.06", 1000, 0.05, 32, 16, 128)
+        c = parse_config("sparse:ema:lru:0.06:block", 1000, 0.05, 32, 16, 0)
+        self.assertEqual(a.t1_blocks, 60)
+        self.assertEqual(b.t1_blocks, 60 + 125)
+        self.assertEqual((c.t1_blocks, c.page), (60, "block"))

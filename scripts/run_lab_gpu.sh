@@ -27,14 +27,14 @@ SPARSE_CFGS="sparse:apf_v2:apf:0.06 sparse:apf_v2:lru:0.06 sparse:apf_v2:pac:0.0
 for CTX in 8192 16384; do
   $PY -m tierkv.bench --model Qwen/Qwen2.5-3B-Instruct --device cuda --dtype bfloat16 --ctx $CTX --samples 10 \
       --workload niah_single --workload niah_multikey --workload variable_tracking --budget 0.05 \
-      --configs exact:-:lru:0.25 exact:-:apf:0.25 $SPARSE_CFGS \
+      --equal-memory --configs exact:-:lru:0.25 exact:-:apf:0.25 $SPARSE_CFGS sparse:apf_v2:apf:0.06:block \
       --out "$OUT/qwen3b_ctx${CTX}.json" | tee "$OUT/qwen3b_ctx${CTX}.log"
 done
 
 # 2. Memory-constrained regime: 7B weights take ~14.5 GB, so a dense 16K cache does not fit.
 #    Dense is expected to OOM (recorded as OOM); tiered runs keep T1 small.
 $PY -m tierkv.bench --model mistralai/Mistral-7B-Instruct-v0.2 --device cuda --dtype bfloat16 --ctx 16384 \
-    --samples 10 --workload niah_single --workload niah_multikey --budget 0.05 \
+    --samples 10 --workload niah_single --workload niah_multikey --budget 0.05 --equal-memory \
     --configs sparse:apf_v2:apf:0.04 sparse:apf_v2:lru:0.04 sparse:apf_v2:pac:0.04 sparse:ema:lru:0.04 \
     --out "$OUT/mistral7b_ctx16k.json" | tee "$OUT/mistral7b_ctx16k.log"
 
