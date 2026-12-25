@@ -134,6 +134,19 @@ class APFv2:
         probs = torch.softmax(logits, -1)
         return block_mass(probs, n_kv, group, self.cfg.block_size, nb).numpy()
 
+    @torch.no_grad()
+    def speculate_sketch(self, layer: int, q_pred: torch.Tensor, sketch: torch.Tensor, n_tokens: int,
+                         group: int, scaling: float) -> np.ndarray:
+        """Score a resident sketch [Hkv, >=N, r] (channels ``self.channels[layer]``) with q_pred [Hq, D]."""
+        n_kv, _, r = sketch.shape
+        d = q_pred.shape[-1]
+        idx = self.channels[layer].to(q_pred.device)
+        qs = torch.gather(q_pred.view(n_kv, group, d), 2, idx[:, None, :].expand(n_kv, group, r))
+        logits = torch.einsum("hnr,hgr->hgn", sketch[:, :n_tokens].float(), qs.float())
+        probs = torch.softmax(logits.reshape(n_kv * group, n_tokens) * scaling, -1)
+        nb = math.ceil(n_tokens / self.cfg.block_size)
+        return block_mass(probs.cpu(), n_kv, group, self.cfg.block_size, nb).numpy()
+
     # -- selection -----------------------------------------------------------------
     def select(self, spec: Optional[np.ndarray], temporal: np.ndarray, nb: int, k: int) -> np.ndarray:
         """Keep-mask [Hkv, nb] with k blocks per head (fewer only if nb < k)."""
