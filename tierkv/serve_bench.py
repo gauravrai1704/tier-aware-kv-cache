@@ -71,6 +71,8 @@ def main(argv=None):
     ap.add_argument("--t1-frac", type=float, default=0.06)
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--window-kb", type=int, default=4096)
+    ap.add_argument("--prefill-chunk", type=int, default=512, help="0: whole prompt in one forward")
+    ap.add_argument("--no-prefix-reuse", action="store_true")
     ap.add_argument("--max-new-cap", type=int, default=0, help="cap generation length (0: official)")
     ap.add_argument("--cpu-link-GBps", type=float, default=0.0)
     ap.add_argument("--check", action="store_true", help="compare every page read with T2 (slow)")
@@ -108,6 +110,7 @@ def main(argv=None):
                                selector=sel if sel != "-" else "apf_v2", block_size=bs, max_batch=conc,
                                link_policy=link, window_kb=a.window_kb, prefix_sharing=share, check=a.check,
                                cpu_link_GBps=a.cpu_link_GBps, t1_device=a.device,
+                               prefill_chunk=a.prefill_chunk, prefix_reuse=not a.no_prefix_reuse,
                                trace_layers=(0, mc.num_hidden_layers - 1) if a.trace_check else ())
             t0 = time.perf_counter()
             eng = Engine(model, cfg)
