@@ -80,6 +80,20 @@ class TestEngine(unittest.TestCase):
             _, st = self.run_engine(mode="sparse", budget=0.3, selector=sel, t1_pages=12, cpu_link_GBps=0.02)
             self.assertGreater(st["checks"], 0)
 
+    def test_host_syncs_are_per_layer_not_per_request(self):
+        """Decode moves data to the host once per layer for the whole batch, plus twice per step
+        (sampled tokens, attention history), however many requests run."""
+        from tierkv.engine import Engine
+        for batch in (1, 4):
+            reqs = [Request(i, p, 16, arrival=0) for i, p in enumerate(self.prompts[:batch])]
+            eng = Engine(self.model, EngineConfig(t1_pages=24, mode="sparse", budget=0.3, selector="apf_v2v",
+                                                  max_batch=batch))
+            try:
+                eng.run(reqs)
+            finally:
+                eng.close()
+            self.assertEqual(eng.host_syncs, eng.step * (eng.L + 2), f"batch={batch}")
+
     def test_planted_bugs_are_caught(self):
         """The bugs that break safety by themselves (model: BugPublishEarly, BugToctou, BugNoWait)."""
         for bug in ("publish_early", "toctou", "no_wait"):

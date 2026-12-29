@@ -136,8 +136,9 @@ class APFv2:
 
     @torch.no_grad()
     def speculate_sketch(self, layer: int, q_pred: torch.Tensor, sketch: torch.Tensor, n_tokens: int,
-                         group: int, scaling: float) -> np.ndarray:
-        """Score a resident sketch [Hkv, >=N, r] (channels ``self.channels[layer]``) with q_pred [Hq, D]."""
+                         group: int, scaling: float, as_tensor: bool = False):
+        """Score a resident sketch [Hkv, >=N, r] (channels ``self.channels[layer]``) with q_pred [Hq, D].
+        ``as_tensor``: return the block mass on the sketch's device (no host transfer)."""
         n_kv, _, r = sketch.shape
         d = q_pred.shape[-1]
         idx = self.channels[layer].to(q_pred.device)
@@ -145,6 +146,8 @@ class APFv2:
         logits = torch.einsum("hnr,hgr->hgn", sketch[:, :n_tokens].float(), qs.float())
         probs = torch.softmax(logits.reshape(n_kv * group, n_tokens) * scaling, -1)
         nb = math.ceil(n_tokens / self.cfg.block_size)
+        if as_tensor:
+            return block_mass(probs, n_kv, group, self.cfg.block_size, nb)
         return block_mass(probs.cpu(), n_kv, group, self.cfg.block_size, nb).numpy()
 
     # -- selection -----------------------------------------------------------------

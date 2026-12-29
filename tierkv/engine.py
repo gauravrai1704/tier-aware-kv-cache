@@ -19,6 +19,11 @@ Decode step, per layer, for the whole batch:
   4. wait on the load fences (rule 3), gather, attend;
   5. unpin, recording the event after the last read (rule 4's grace period).
 
+Host synchronization: decode moves data to the host once per layer for the whole batch
+(the plan and verify scores of every request, ``_scores``) and twice per step (sampled
+tokens; attention masses for APF's history, kept on the device until then). Attention for
+the batch is one padded kernel. ``host_syncs_per_token`` reports it.
+
 ``check=True`` compares every page read against T2, which is the model's NoStaleRead
 invariant checked at run time, plus the pool's consistency invariant after each layer.
 
@@ -97,6 +102,7 @@ class Request:
     pf_k: List[torch.Tensor] = field(default_factory=list)   # per layer [Hkv, n, D]: prefill working buffer
     pf_v: List[torch.Tensor] = field(default_factory=list)
     pending_reg: List[tuple] = field(default_factory=list)   # (prefix hash, block) registered once written
+    obs: Dict[int, torch.Tensor] = field(default_factory=dict)  # this step's attention mass per layer (device)
     st: Dict[str, float] = field(default_factory=lambda: dict(
         steps=0, needed=0, hits=0, misses=0, bypass=0, late=0, wait_s=0.0,
         pf_issued=0, pf_used=0, pf_wasted=0, shared_blocks=0, reused_tokens=0, prefill_chunks=0, t_admit=0.0, t_first=0.0, t_done=0.0))
@@ -216,6 +222,7 @@ class Engine:
         self._hooks = [m.register_forward_pre_hook(self._pre_hook, with_kwargs=True) for m in self.attn]
         self.cache = Cache(layers=[_Layer(self, l) for l in range(self.L)])
         self.checks = 0
+        self.host_syncs = 0
 
     def close(self):
         for h in self._hooks:
@@ -465,18 +472,16 @@ class Engine:
         q, _ = rope(q, q, cos, sin)
         return q[:, :, 0, :].float()                                      # [B, H, D]
 
-    def _plan(self, r: Request, layer: int, qp: Optional[torch.Tensor], after, deadline: int):
-        """Choose ``r``'s pages for ``layer`` before it runs, and queue their prefetch."""
+    def _plan(self, r: Request, layer: int, spec: Optional[np.ndarray], after, deadline: int):
+        """Choose ``r``'s pages for ``layer`` before it runs, and queue their prefetch.
+        ``spec``: block scores of the predicted query (from ``_scores``), or None."""
         cfg = self.cfg
         n_tok = r.length[layer] + 1
         nb = math.ceil(n_tok / cfg.block_size)
         if cfg.mode == "exact":
             pages = self._pages_of(r, np.ones((self.n_kv, nb), bool))
         else:
-            spec = None
-            if qp is not None and layer in r.sketch:
-                spec = r.apf.speculate_sketch(layer, qp, r.sketch[layer], r.length[layer], self.g,
-                                              self.attn[layer].scaling)
+            if spec is not None:
                 spec = np.pad(spec, ((0, 0), (0, nb - spec.shape[-1])))
             k = max(1, min(nb, math.ceil(cfg.budget * nb)))
             sel = r.apf.select(spec, r.apf.temporal(layer, nb), nb, k)
@@ -509,36 +514,69 @@ class Engine:
         return s, f, (s >= 0 and not had)
 
     # -- decode -----------------------------------------------------------------------------
+    def _to_host(self, t: torch.Tensor) -> torch.Tensor:
+        """Every device -> host transfer in decode goes through here (each one stalls the host)."""
+        self.host_syncs += 1
+        return t.cpu()
+
+    @torch.no_grad()
+    def _scores(self, layer: int, reqs: List[Request], query: torch.Tensor, scaling: float) -> dict:
+        """One GPU pass, one transfer: every request's plan scores for layer+1 (predicted query)
+        and, for apf_v2v, verify scores for this layer (real query)."""
+        jobs = []
+        if self.uses_sketch:
+            if layer + 1 < self.L:
+                qps = self._predicted_queries(layer + 1, layer)
+                if qps is not None:
+                    sc = self.attn[layer + 1].scaling
+                    for b, r in enumerate(reqs):
+                        if layer + 1 in r.sketch:
+                            jobs.append((b, "plan", r.apf.speculate_sketch(
+                                layer + 1, qps[b], r.sketch[layer + 1], r.length[layer + 1], self.g, sc,
+                                as_tensor=True)))
+            if self.cfg.selector == "apf_v2v":
+                for b, r in enumerate(reqs):
+                    if layer in r.sketch:
+                        jobs.append((b, "verify", r.apf.speculate_sketch(
+                            layer, query[b, :, 0, :].float(), r.sketch[layer], r.length[layer], self.g, scaling,
+                            as_tensor=True)))
+        if not jobs:
+            return {}
+        flat = self._to_host(torch.cat([t.reshape(-1).float() for *_, t in jobs])).numpy()
+        out, o = {}, 0
+        for b, kind, t in jobs:
+            out[(b, kind)] = flat[o:o + t.numel()].reshape(t.shape)
+            o += t.numel()
+        return out
+
     @torch.no_grad()
     def decode_attention(self, module, query: torch.Tensor, scaling: float) -> torch.Tensor:
-        cfg, layer, g, G, hpu, bs = self.cfg, module.layer_idx, module.num_key_value_groups, \
-            self.G, self.hpu, self.cfg.block_size
+        cfg, layer, G, hpu, bs = self.cfg, module.layer_idx, self.G, self.hpu, self.cfg.block_size
         pool, store = self.pools[layer], self.store
         self.link.advance(self._tick(layer))
         reqs = self.batch
+        scores = self._scores(layer, reqs, query, scaling)
 
         # 1. plan the next layer for every request (its copies overlap this layer's compute)
         if layer + 1 < self.L:
             after = self._after_event()
-            qps = self._predicted_queries(layer + 1, layer) if self.uses_sketch else None
             for b, r in enumerate(reqs):
-                self._plan(r, layer + 1, None if qps is None else qps[b], after, self._tick(layer + 1))
+                self._plan(r, layer + 1, scores.get((b, "plan")), after, self._tick(layer + 1))
 
         # 2. select, then look up and pin everything before anyone evicts
         plans = []
         for b, r in enumerate(reqs):
             n = r.length[layer]
             nb = math.ceil(n / bs)
-            q = query[b, :, 0, :]
             if cfg.mode == "exact":
                 sel = np.ones((self.n_kv, nb), bool)
             else:
                 k = max(1, min(nb, math.ceil(cfg.budget * nb)))
                 sel = r.pending_sel.pop(layer, None)
-                if cfg.selector == "apf_v2v" and layer in r.sketch:
-                    spec = r.apf.speculate_sketch(layer, q.float(), r.sketch[layer], n, g, scaling)
-                    spec = np.pad(spec, ((0, 0), (0, nb - spec.shape[-1])))
-                    sel = r.apf.select(spec, r.apf.temporal(layer, nb), nb, k)
+                ver = scores.get((b, "verify"))
+                if ver is not None:                                  # apf_v2v: re-select with the real query
+                    ver = np.pad(ver, ((0, 0), (0, nb - ver.shape[-1])))
+                    sel = r.apf.select(ver, r.apf.temporal(layer, nb), nb, k)
                 elif sel is None:
                     sel = r.apf.select(None, r.apf.temporal(layer, nb), nb, k)
                 sel = self._force(sel, nb)
@@ -573,9 +611,8 @@ class Engine:
             for pl in plans:
                 pool.pin_late(pl["found"])
 
-        # 4. wait, gather, attend
-        outs = []
-        for b, pl in enumerate(plans):
+        # 4. wait for every request's copies, then one batched gather and attention
+        for pl in plans:
             r = pl["r"]
             t0 = time.perf_counter()
             for f in pl["fence"]:
@@ -584,7 +621,7 @@ class Engine:
                         r.st["late"] += 1
                     f.wait(self.link)
             r.st["wait_s"] += time.perf_counter() - t0
-            outs.append(self._attend(r, layer, query[b, :, 0, :], scaling, pl))
+        out = self._attend_batch(layer, query, scaling, plans)
         use_ev = self._after_event()
 
         # 5. unpin
@@ -592,62 +629,83 @@ class Engine:
             pool.unpin(pl["slot"], use_ev)
         if cfg.check:
             pool.check_consistent()
-        return torch.stack(outs)[:, None].to(query.dtype)
-
-    def _attend(self, r: Request, layer: int, q: torch.Tensor, scaling: float, pl: dict) -> torch.Tensor:
-        cfg, G, hpu, bs, g = self.cfg, self.G, self.hpu, self.cfg.block_size, self.g
-        pool, store = self.pools[layer], self.store
-        n, nb, sel, kmax = pl["n"], pl["nb"], pl["sel"], pl["kmax"]
-        gi_idx, b_idx, pos, pages = pl["gi"], pl["bi"], pl["pos"], pl["pages"]
-        slots = np.array(pl["slot"])
-        K = torch.zeros((G, kmax, hpu, bs, self.d), dtype=self.dtype, device=cfg.t1_device)
-        V = torch.zeros_like(K)
-        res = np.flatnonzero(slots >= 0)
-        if pool.tr is not None:
-            for j in res.tolist():
-                pool.tr(layer, "Read", pages[j], int(slots[j]))
-        if len(res):
-            st = torch.from_numpy(slots[res]).to(cfg.t1_device)
-            gi_t = torch.from_numpy(gi_idx[res]).to(cfg.t1_device)
-            ps_t = torch.from_numpy(pos[res]).to(cfg.t1_device)
-            K[gi_t, ps_t] = pool.t1_k[st]
-            V[gi_t, ps_t] = pool.t1_v[st]
-        byp = pl["bypass"]
-        if byp:                                          # synchronous read from T2: a stall
-            src = torch.tensor([store.resolve(pages[j]) for j in byp])
-            K[torch.from_numpy(gi_idx[byp]), torch.from_numpy(pos[byp])] = store.kp[layer][src].to(cfg.t1_device)
-            V[torch.from_numpy(gi_idx[byp]), torch.from_numpy(pos[byp])] = store.vp[layer][src].to(cfg.t1_device)
-            r.st["bypass"] += len(byp)
-        if cfg.check:
-            self._check_pages(layer, pages, K, V, gi_idx, b_idx, pos, n)
-        r.st["needed"] += len(pages)
-        r.st["hits"] += len(pages) - len(byp)
-        mine = r.prefetched.get(layer, set())
-        used = mine & set(pages)
-        r.st["pf_used"] += len(used)
-        r.st["pf_wasted"] += len(mine) - len(used)
-        r.prefetched[layer] = set()
-
-        Kh = K.permute(0, 2, 1, 3, 4).reshape(self.n_kv, kmax * bs, self.d).float()
-        Vh = V.permute(0, 2, 1, 3, 4).reshape(self.n_kv, kmax * bs, self.d).float()
-        blk = np.zeros((G, kmax), np.int64)
-        blk[gi_idx, pos] = b_idx
-        ok = np.zeros((G, kmax), bool)
-        ok[gi_idx, pos] = True
-        head_blk = np.repeat(blk, hpu, axis=0)
-        head_ok = np.repeat(ok, hpu, axis=0) & np.take_along_axis(sel, head_blk, 1)
-        tok = head_blk[:, :, None] * bs + np.arange(bs)[None, None]
-        valid = torch.from_numpy((head_ok[:, :, None] & (tok < n)).reshape(self.n_kv, -1)).to(Kh.device)
-        logits = torch.einsum("hnd,hd->hn", Kh.repeat_interleave(g, 0), q.float()) * scaling
-        logits = logits.masked_fill(~valid.repeat_interleave(g, 0), float("-inf"))
-        probs = torch.softmax(logits, -1)
-        out = torch.einsum("hn,hnd->hd", probs, Vh.repeat_interleave(g, 0))
-        if r.apf is not None:
-            hm = probs.view(self.n_kv, g, kmax, bs).sum(-1).mean(1).cpu().numpy()
-            full = np.zeros((self.n_kv, nb), np.float32)
-            np.put_along_axis(full, head_blk, np.where(head_ok, hm, 0.0), 1)
-            r.apf.observe(layer, full)
         return out
+
+    def _attend_batch(self, layer: int, query: torch.Tensor, scaling: float, plans: List[dict]) -> torch.Tensor:
+        """Attention for the whole batch in one padded kernel. Pages are gathered from T1 in one
+        indexed copy (bypass pages straight from T2); attention masses stay on the device until
+        the end of the step."""
+        cfg, G, hpu, bs, g, dev = self.cfg, self.G, self.hpu, self.cfg.block_size, self.g, self.cfg.t1_device
+        pool, store = self.pools[layer], self.store
+        B = len(plans)
+        KM = max(pl["kmax"] for pl in plans)
+        NB = max(pl["nb"] for pl in plans)
+        K = torch.zeros((B, G, KM, hpu, bs, self.d), dtype=self.dtype, device=dev)
+        V = torch.zeros_like(K)
+        rb, rg, rp, rs = [], [], [], []                  # resident: batch row, group, position, slot
+        yb, yg, yp, ysrc = [], [], [], []                # bypass: ... and T2 page
+        valid = np.zeros((B, self.n_kv, KM * bs), bool)
+        head_blk = np.zeros((B, self.n_kv, KM), np.int64)
+        head_ok = np.zeros((B, self.n_kv, KM), bool)
+        for b, pl in enumerate(plans):
+            r, pages, slots = pl["r"], pl["pages"], np.array(pl["slot"])
+            gi_idx, b_idx, pos, n, sel = pl["gi"], pl["bi"], pl["pos"], pl["n"], pl["sel"]
+            byp = set(pl["bypass"])
+            for j in range(len(pages)):
+                if j in byp:
+                    yb.append(b); yg.append(gi_idx[j]); yp.append(pos[j]); ysrc.append(store.resolve(pages[j]))
+                else:
+                    rb.append(b); rg.append(gi_idx[j]); rp.append(pos[j]); rs.append(slots[j])
+                    if pool.tr is not None:
+                        pool.tr(layer, "Read", pages[j], int(slots[j]))
+            blk = np.zeros((G, KM), np.int64)
+            blk[gi_idx, pos] = b_idx
+            ok = np.zeros((G, KM), bool)
+            ok[gi_idx, pos] = True
+            hb = np.repeat(blk, hpu, axis=0)
+            hok = np.repeat(ok, hpu, axis=0) & np.take_along_axis(sel, np.minimum(hb, pl["nb"] - 1), 1)
+            tok = hb[:, :, None] * bs + np.arange(bs)[None, None]
+            valid[b] = (hok[:, :, None] & (tok < n)).reshape(self.n_kv, -1)
+            head_blk[b], head_ok[b] = hb, hok
+            r.st["needed"] += len(pages)
+            r.st["hits"] += len(pages) - len(byp)
+            r.st["bypass"] += len(byp)
+            mine = r.prefetched.get(layer, set())
+            used = mine & set(pages)
+            r.st["pf_used"] += len(used)
+            r.st["pf_wasted"] += len(mine) - len(used)
+            r.prefetched[layer] = set()
+        if rs:
+            idx = torch.from_numpy(np.array([rb, rg, rp], np.int64)).to(dev)
+            st = torch.from_numpy(np.array(rs, np.int64)).to(dev)
+            K[idx[0], idx[1], idx[2]] = pool.t1_k[st]
+            V[idx[0], idx[1], idx[2]] = pool.t1_v[st]
+        if ysrc:                                          # synchronous reads from T2: stalls
+            idx = torch.from_numpy(np.array([yb, yg, yp], np.int64)).to(dev)
+            src = torch.tensor(ysrc)
+            K[idx[0], idx[1], idx[2]] = store.kp[layer][src].to(dev)
+            V[idx[0], idx[1], idx[2]] = store.vp[layer][src].to(dev)
+        if cfg.check:
+            for b, pl in enumerate(plans):
+                self._check_pages(layer, pl["pages"], K[b], V[b], pl["gi"], pl["bi"], pl["pos"], pl["n"])
+
+        Kh = K.permute(0, 1, 3, 2, 4, 5).reshape(B, self.n_kv, KM * bs, self.d).float()
+        Vh = V.permute(0, 1, 3, 2, 4, 5).reshape(B, self.n_kv, KM * bs, self.d).float()
+        vt = torch.from_numpy(valid).to(dev)
+        q = query[:, :, 0, :].float()                                           # [B, H, D]
+        logits = torch.einsum("bhnd,bhd->bhn", Kh.repeat_interleave(g, 1), q) * scaling
+        logits = logits.masked_fill(~vt.repeat_interleave(g, 1), float("-inf"))
+        probs = torch.softmax(logits, -1)
+        out = torch.einsum("bhn,bhnd->bhd", probs, Vh.repeat_interleave(g, 1))
+        if self.cfg.mode == "sparse":                     # observed mass per (head, block), kept on device
+            hm = probs.view(B, self.n_kv, g, KM, bs).sum(-1).mean(2)             # [B, Hkv, KM]
+            hm = hm * torch.from_numpy(head_ok).to(dev)
+            full = torch.zeros((B, self.n_kv, NB + 1), dtype=hm.dtype, device=dev)
+            hb = torch.from_numpy(np.where(head_ok, head_blk, NB)).to(dev)      # unused slots -> dummy column
+            full.scatter_add_(2, hb, hm)
+            for b, pl in enumerate(plans):
+                pl["r"].obs[layer] = full[b, :, :pl["nb"]]
+        return out[:, None].to(query.dtype)
 
     def _check_pages(self, layer, pages, K, V, gi_idx, b_idx, pos, n):
         """NoStaleRead at run time: every page read equals its T2 copy (valid tokens only)."""
@@ -673,6 +731,19 @@ class Engine:
                         pool.drop(vb * self.G + gi)
         r.done = True
         r.st["t_done"] = time.perf_counter()
+
+    def _observe(self, reqs: List[Request]):
+        """This step's attention masses for every request and layer: one transfer, then APF history."""
+        items = [(r, l, t) for r in reqs if r.apf is not None for l, t in r.obs.items()]
+        if not items:
+            return
+        flat = self._to_host(torch.cat([t.reshape(-1).float() for *_, t in items])).numpy()
+        o = 0
+        for r, l, t in items:
+            r.apf.observe(l, flat[o:o + t.numel()].reshape(t.shape))
+            o += t.numel()
+        for r in reqs:
+            r.obs = {}
 
     def _finished(self, r: Request, eos: Set[int]) -> bool:
         return (len(r.gen) >= r.max_new or r.gen[-1] in eos or (r.stop is not None and r.stop(r.gen)))
@@ -720,7 +791,8 @@ class Engine:
                 pos = torch.tensor([[r.length[0]] for r in active], device=self.model.device)
                 out = self.model(input_ids=ids, position_ids=pos, cache=self.cache, use_cache=True,
                                  attention_mask={"full_attention": None}, logits_to_keep=1)
-                nxt = out.logits[:, -1].argmax(-1).tolist()
+                nxt = self._to_host(out.logits[:, -1].argmax(-1)).tolist()
+                self._observe(active)
                 self.step += 1
                 still = []
                 for r, t in zip(active, nxt):
@@ -769,6 +841,7 @@ class Engine:
             "prefill_ms_p50": pct(ttft_admit, 0.5),
             "tpot_ms_p50": pct(tpot, 0.5), "tpot_ms_p99": pct(tpot, 0.99),
             "evictions": sum(p.evictions for p in self.pools), "checks": self.checks,
+            "host_syncs_per_token": self.host_syncs / tok,
             **{"link_" + k: v for k, v in self.link.stats.summary().items()},
         }
 
