@@ -65,6 +65,33 @@ neither issued nor queued, and, as liveness, every waiting reader is eventually 
 | priority | priority stamp | holds (escalation always pushes, which hid the bug) |
 | priority | version | holds |
 
+## Trace checking (`PoolTrace.tla`)
+
+The models above are checked exhaustively on small instances. Trace checking ties them to
+the running code:
+
+1. **Log:** the slot pool logs every protocol step (`tierkv/pool.py`), and the engine logs
+   every slot it reads and every tail write. Each step is logged under the lock that orders
+   it, so the log is the order in which things actually happened.
+2. **Specify:** `PoolTrace.tla` has one action per pool operation, with the protocol's guards.
+3. **Replay:** TLC replays the log (`tierkv/trace.py`), following Cirstea, Kuppe, Merz et al.,
+   *Validating Traces of Distributed Programs Against TLA+ Specifications*. A step whose guard
+   fails is **rejected**; a stale read or clobbered tail violates **NoStaleRead** or
+   **NoClobber**.
+
+| Engine run (tiny model, 4 requests, T1 under pressure, layers 0 and 2) | Verdict |
+|---|---|
+| correct protocol, exact and sparse | accepted (1,000–1,900 events per layer) |
+| `toctou`: lookup, then pin later | **rejected** at the first unpinned lookup, event 7–9, whether or not that run went on to read stale data |
+| `no_wait` | **NoStaleRead violated** at event 11–15 |
+| `publish_early` | **NoStaleRead violated** at event 11–15 |
+| `eager_reuse` | accepted on CPU, where the last reader has always finished. Each `Release` records whether the last reader's CUDA event had finished, so on a GPU an early reuse is rejected. |
+
+On real runs (Qwen2.5-0.5B, 4K RULER prompts, 4 concurrent requests, layers 0 and 23), every
+trace is accepted: about 3,900 events per layer for sparse decoding and about 19,000 for
+exact. TLC replays each in seconds. `serve_bench.py --trace-check` does this for every run,
+and `tests/test_engine.py` (`TestTraceValidation`) covers the verdicts above.
+
 ## Mapping to the code
 
 Single-request runtime, `tierkv/runtime.py`:
@@ -105,6 +132,6 @@ safe on its own. Their pair needs the GPU stress test.
 
 - Finite instances: 2–3 pages, 2 slots, 2 requests, bounded queues.
 - Not modelled: page contents, per-head paging, or the sparse selection itself.
-- Not checked: whether the Python code matches the model. The tables above are a manual
-  mapping; the run-time checks test the main invariant. Trace checking (replaying the
-  engine's protocol log through TLC) is the next step.
+- Code vs. model: every run's own protocol steps are trace-checked (`PoolTrace.tla`).
+  `PoolTrace.tla` is related to `TieredKV.tla` informally, rule by rule, with no refinement
+  proof. Stream order sits below the pool's level and is covered only by `TieredKV.tla`.

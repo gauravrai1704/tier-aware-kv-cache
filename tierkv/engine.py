@@ -43,6 +43,7 @@ from policies.apf_v2 import APFv2, APFv2Config, block_mass
 from tierkv import runtime as _rt
 from tierkv.link import DEMAND, PREFETCH, Job, Link
 from tierkv.pool import Bugs, SlotPool
+from tierkv.trace import Tracer
 from tierkv.runtime import APF_SELECTORS, SEED_WINDOW
 
 from transformers.cache_utils import Cache, CacheLayerMixin
@@ -63,7 +64,10 @@ class EngineConfig:
     window_kb: int = 4096              # issued-but-unfinished copy bytes on the link
     drop_stale: bool = True
     prefix_sharing: bool = True
+    prefill_chunk: int = 512           # prompt tokens per prefill forward, interleaved with decode (0: whole prompt)
+    prefix_reuse: bool = True          # with prefix_sharing: load shared prefix KV from T2 instead of recomputing
     check: bool = False
+    trace_layers: tuple = ()           # log these layers' protocol steps for TLC (tierkv/trace.py)
     bugs: Bugs = field(default_factory=Bugs)
     cpu_link_GBps: float = 0.0         # CPU only: pace copies (development emulation)
     t1_device: str = "cuda" if torch.cuda.is_available() else "cpu"
@@ -89,9 +93,13 @@ class Request:
     qabs: Dict[int, np.ndarray] = field(default_factory=dict)
     pending_sel: Dict[int, np.ndarray] = field(default_factory=dict)
     prefetched: Dict[int, Set[int]] = field(default_factory=dict)
+    pf_pos: int = 0                                          # prompt tokens whose KV is in the prefill buffer
+    pf_k: List[torch.Tensor] = field(default_factory=list)   # per layer [Hkv, n, D]: prefill working buffer
+    pf_v: List[torch.Tensor] = field(default_factory=list)
+    pending_reg: List[tuple] = field(default_factory=list)   # (prefix hash, block) registered once written
     st: Dict[str, float] = field(default_factory=lambda: dict(
         steps=0, needed=0, hits=0, misses=0, bypass=0, late=0, wait_s=0.0,
-        pf_issued=0, pf_used=0, pf_wasted=0, shared_blocks=0, t_admit=0.0, t_first=0.0, t_done=0.0))
+        pf_issued=0, pf_used=0, pf_wasted=0, shared_blocks=0, reused_tokens=0, prefill_chunks=0, t_admit=0.0, t_first=0.0, t_done=0.0))
     done: bool = False
 
 
@@ -154,8 +162,8 @@ class _Layer(CacheLayerMixin):
         pass
 
     def update(self, key_states, value_states, *args, **kwargs):
-        if key_states.shape[2] > 1:
-            self.eng.write_prompt(self.layer, key_states, value_states)
+        if self.eng.phase == "prefill":
+            return self.eng.prefill_update(self.layer, key_states, value_states)
         else:
             for b, r in enumerate(self.eng.batch):
                 self.eng.append(r, self.layer, key_states[b, :, 0], value_states[b, :, 0])
@@ -166,7 +174,7 @@ class _Layer(CacheLayerMixin):
 
     def get_seq_length(self) -> int:
         b = self.eng.batch
-        return b[0].length[self.layer] if len(b) == 1 else 0
+        return b[0].length[self.layer] if len(b) == 1 and b[0].length else 0
 
     def get_max_length(self) -> int:
         return -1
@@ -190,7 +198,9 @@ class Engine:
         if cfg.t1_pages < (cfg.max_batch + 1) * self.G:
             raise ValueError(f"t1_pages must be >= (max_batch + 1) * {self.G} (a tail page per request and head)")
         bs = cfg.block_size
-        self.pools = [SlotPool(l, cfg.t1_pages, (self.hpu, bs, self.d), self.dtype, cfg.t1_device, cfg.bugs)
+        self.tracer = Tracer(cfg.trace_layers) if cfg.trace_layers else None
+        self.pools = [SlotPool(l, cfg.t1_pages, (self.hpu, bs, self.d), self.dtype, cfg.t1_device, cfg.bugs,
+                               self.tracer if l in cfg.trace_layers else None)
                       for l in range(self.L)]
         self.link = Link(self.cuda, cfg.link_policy, cfg.window_kb << 10, cfg.drop_stale,
                          stream_order=not cfg.bugs.no_stream_order, cpu_link_GBps=cfg.cpu_link_GBps)
@@ -200,6 +210,8 @@ class Engine:
         self.batch: List[Request] = []
         self.inputs: Dict[int, tuple] = {}
         self.step = 0
+        self.phase = "decode"
+        self.peak_prefill_MB = 0.0
         self.uses_sketch = cfg.mode == "sparse" and cfg.selector in APF_SELECTORS
         self._hooks = [m.register_forward_pre_hook(self._pre_hook, with_kwargs=True) for m in self.attn]
         self.cache = Cache(layers=[_Layer(self, l) for l in range(self.L)])
@@ -226,6 +238,7 @@ class Engine:
     # -- writes -----------------------------------------------------------------------------
     @torch.no_grad()
     def write_prompt(self, layer: int, k: torch.Tensor, v: torch.Tensor):
+        """The finished prompt's K, V [1, Hkv, n, D] go to T2 (blocks this request owns)."""
         r, bs = self.batch[0], self.cfg.block_size
         n = k.shape[2]
         nb = math.ceil(n / bs)
@@ -258,6 +271,8 @@ class Engine:
         vb = r.blocks[b]
         for gi in range(G):
             s = pool.slot_of(vb * G + gi)
+            if pool.tr is not None:
+                pool.tr(layer, "Write", vb * G + gi, s)
             pool.t1_k[s, :, off].copy_(k[gi * hpu:(gi + 1) * hpu])
             pool.t1_v[s, :, off].copy_(v[gi * hpu:(gi + 1) * hpu])
         row = self.store.row_of[vb]
@@ -297,7 +312,7 @@ class Engine:
                 if vb is None:
                     vb = self.store.new_block()
                     r.new_blocks.add(vb)
-                    self.store.register(h, vb)
+                    r.pending_reg.append((h, vb))        # shareable once its KV is in T2
                 else:
                     r.st["shared_blocks"] += 1
             if vb is None:
@@ -305,16 +320,85 @@ class Engine:
                 r.new_blocks.add(vb)
             r.blocks.append(vb)
 
-    @torch.no_grad()
-    def prefill(self, r: Request) -> int:
+    def _start_prefill(self, r: Request):
+        """Map the prompt's blocks; with prefix reuse, load the shared prefix's KV from T2."""
         r.length = [0] * self.L
         self._map_prompt(r)
-        self.batch = [r]
         n = r.input_ids.shape[1]
-        out = self.model(input_ids=r.input_ids.to(self.model.device), cache=self.cache, use_cache=True,
-                         logits_to_keep=1, position_ids=torch.arange(n, device=self.model.device)[None])
+        dev = self.cfg.t1_device
+        r.pf_k = [torch.empty((self.n_kv, n, self.d), dtype=self.dtype, device=dev) for _ in range(self.L)]
+        r.pf_v = [torch.empty_like(t) for t in r.pf_k]
+        self.peak_prefill_MB = max(self.peak_prefill_MB, 2 * self.L * self.n_kv * n * self.d * self.elt / 2**20)
+        start = 0
+        if self.cfg.prefix_sharing and self.cfg.prefix_reuse:
+            bs = self.cfg.block_size
+            lead = 0
+            for vb in r.blocks:
+                if vb in r.new_blocks:
+                    break
+                lead += 1
+            start = min(lead * bs, n - 1)                # the last token is always computed (its logits)
+            if start:
+                rows = torch.tensor([self.store.row_of[vb] for vb in r.blocks[:lead]])
+                for l in range(self.L):
+                    kk = self.store.k[l][rows].transpose(0, 1).reshape(self.n_kv, -1, self.d)[:, :start]
+                    vv = self.store.v[l][rows].transpose(0, 1).reshape(self.n_kv, -1, self.d)[:, :start]
+                    r.pf_k[l][:, :start].copy_(kk)
+                    r.pf_v[l][:, :start].copy_(vv)
+                r.st["reused_tokens"] = start
+        r.pf_pos = start
+
+    @torch.no_grad()
+    def _prefill_chunk(self, r: Request) -> Optional[int]:
+        """Run the next prompt chunk. Returns the first generated token after the last chunk."""
+        n = r.input_ids.shape[1]
+        c = self.cfg.prefill_chunk or n
+        s, e = r.pf_pos, min(n, r.pf_pos + c)
+        self.batch, self.phase = [r], "prefill"
+        r.length = [s] * self.L
+        try:
+            dev = self.model.device
+            out = self.model(input_ids=r.input_ids[:, s:e].to(dev), cache=self.cache, use_cache=True,
+                             position_ids=torch.arange(s, e, device=dev)[None], logits_to_keep=1,
+                             attention_mask={"full_attention": None})
+        finally:
+            self.phase = "decode"
+        r.pf_pos = e
+        r.st["prefill_chunks"] += 1
+        if e < n:
+            return None
+        for l in range(self.L):                       # the whole prompt to T2 in one transfer per layer
+            self.write_prompt(l, r.pf_k[l][None], r.pf_v[l][None])
+        for h, vb in r.pending_reg:
+            self.store.register(h, vb)
+        r.pending_reg = []
+        r.pf_k, r.pf_v = [], []
         self._after_prefill(r)
         return int(out.logits[0, -1].argmax())
+
+    @torch.no_grad()
+    def prefill_update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
+        """A prompt chunk's K, V [1, Hkv, c, D] into the buffer; returns all K, V so far."""
+        r = self.batch[0]
+        s = r.length[layer]
+        e = s + k.shape[2]
+        r.pf_k[layer][:, s:e] = k[0]
+        r.pf_v[layer][:, s:e] = v[0]
+        r.length[layer] = e
+        return r.pf_k[layer][None, :, :e], r.pf_v[layer][None, :, :e]
+
+    @torch.no_grad()
+    def prefill_attention(self, module, query, key, value, scaling):
+        """Causal attention of a chunk (queries at positions s..e-1) over keys 0..e-1."""
+        r, g = self.batch[0], module.num_key_value_groups
+        c, e = query.shape[2], key.shape[2]
+        s = e - c
+        mask = torch.arange(e, device=query.device)[None, :] <= (s + torch.arange(c, device=query.device))[:, None]
+        out = torch.nn.functional.scaled_dot_product_attention(
+            query, key.repeat_interleave(g, 1), value.repeat_interleave(g, 1), attn_mask=mask, scale=scaling)
+        if e == r.input_ids.shape[1] and self.cfg.mode == "sparse":
+            self.prefill_stats(module, query, key, scaling)
+        return out.transpose(1, 2).contiguous()
 
     def _after_prefill(self, r: Request):
         cfg, G, bs = self.cfg, self.G, self.cfg.block_size
@@ -519,6 +603,9 @@ class Engine:
         K = torch.zeros((G, kmax, hpu, bs, self.d), dtype=self.dtype, device=cfg.t1_device)
         V = torch.zeros_like(K)
         res = np.flatnonzero(slots >= 0)
+        if pool.tr is not None:
+            for j in res.tolist():
+                pool.tr(layer, "Read", pages[j], int(slots[j]))
         if len(res):
             st = torch.from_numpy(slots[res]).to(cfg.t1_device)
             gi_t = torch.from_numpy(gi_idx[res]).to(cfg.t1_device)
@@ -606,19 +693,27 @@ class Engine:
         n_tokens = 0
         _rt._ACTIVE = self
         try:
-            while queue or active:
-                while queue and len(active) < self.cfg.max_batch and queue[0].arrival <= self.step:
-                    r = queue.popleft()
-                    r.st["t_admit"] = time.perf_counter()
-                    r.gen = [self.prefill(r)]
-                    r.st["t_first"] = time.perf_counter()
-                    n_tokens += 1
-                    if self._finished(r, eos):
-                        self._finish(r)
-                    else:
-                        active.append(r)
+            prefilling: Optional[Request] = None
+            while queue or active or prefilling:
+                if prefilling is None and queue and len(active) < self.cfg.max_batch \
+                        and queue[0].arrival <= self.step:
+                    prefilling = queue.popleft()
+                    prefilling.st["t_admit"] = time.perf_counter()
+                    self._start_prefill(prefilling)
+                if prefilling is not None:
+                    first = self._prefill_chunk(prefilling)
+                    if first is not None:
+                        r, prefilling = prefilling, None
+                        r.gen = [first]
+                        r.st["t_first"] = time.perf_counter()
+                        n_tokens += 1
+                        if self._finished(r, eos):
+                            self._finish(r)
+                        else:
+                            active.append(r)
                 if not active:
-                    self.step += 1
+                    if prefilling is None:
+                        self.step += 1
                     continue
                 self.batch = active
                 ids = torch.tensor([[r.gen[-1]] for r in active], device=self.model.device)

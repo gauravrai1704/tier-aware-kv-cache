@@ -198,5 +198,5 @@ class Link:
                 pool.t1_v[s].copy_(job.t2v[src])
             if self.cpu_bw:
                 time.sleep(job.nbytes / self.cpu_bw)
+        pool.complete(s, job.u, src is not None)     # logged and published before any reader is released
         job.fence.host.set()
-        pool.complete(s)

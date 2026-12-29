@@ -649,6 +649,8 @@ def _attention(module, query, key, value, attention_mask, dropout=0.0, scaling=N
     if rt is None:
         return sdpa_attention_forward(module, query, key, value, attention_mask,
                                       dropout=dropout, scaling=scaling, **kwargs)
+    if getattr(rt, "phase", None) == "prefill":                # multi-request engine, chunked prefill
+        return rt.prefill_attention(module, query, key, value, scaling), None
     if query.shape[2] > 1:
         rt.prefill_stats(module, query, key, scaling)
         return sdpa_attention_forward(module, query, key, value, attention_mask,

@@ -71,7 +71,7 @@ class Fence:
 
 class SlotPool:
     def __init__(self, layer: int, n_slots: int, page_shape: Tuple[int, ...], dtype, device: str,
-                 bugs: Optional[Bugs] = None):
+                 bugs: Optional[Bugs] = None, tracer=None):
         self.layer, self.n = layer, n_slots
         self.cuda = device.startswith("cuda")
         self.t1_k = torch.zeros((n_slots, *page_shape), dtype=dtype, device=device)
@@ -91,6 +91,11 @@ class SlotPool:
         self.lock = threading.Lock()
         self.bugs = bugs or Bugs()
         self.evictions = 0
+        self.tr = tracer                               # trace.Tracer: protocol steps for TLC (PoolTrace.tla)
+
+    def _log(self, op: str, u: int = -1, s: int = -1, x: int = 0):
+        if self.tr is not None:
+            self.tr(self.layer, op, int(u), int(s), int(x))
 
     # -- helpers (lock held) --------------------------------------------------------------
     def _reap(self):
@@ -103,13 +108,17 @@ class SlotPool:
                 keep.append(s)
         self.retiring = keep
 
-    def _release(self, s: int):
+    def _release(self, s: int, log: bool = True):
+        if log:                                        # x: the grace period (last reader) has passed
+            ev = self.last_use[s]
+            self._log("Release", -1, s, int(ev is None or ev.query()))
         self.state[s], self.owner[s], self.pins[s] = FREE, -1, 0
         self.locked[s] = self.doomed[s] = False
         self.fence[s] = self.last_use[s] = None
         self.free.append(s)
 
     def _retire(self, s: int):
+        self._log("Retire", -1, s)
         if self.bugs.eager_reuse:
             self._release(s)
         else:
@@ -135,6 +144,7 @@ class SlotPool:
             if v is None:
                 return None
             del self.table[int(self.owner[v])]
+            self._log("Evict", self.owner[v], v)
             self.evictions += 1
             self._retire(v)
             self._reap()
@@ -159,6 +169,9 @@ class SlotPool:
                 if s >= 0 and self.state[s] in (FILLING, READY):
                     if not self.bugs.toctou:
                         self.pins[s] += 1
+                        self._log("LookupPin", u, s)
+                    else:
+                        self._log("Lookup", u, s)
                     out.append((s, self._fence_for(s)))
                 else:
                     out.append((-1, None))
@@ -170,6 +183,7 @@ class SlotPool:
             for s in slots:
                 if s >= 0:
                     self.pins[s] += 1
+                    self._log("Pin", -1, s)
 
     def reserve(self, u: int, protected: Set[int], pin: bool) -> Tuple[int, Optional[Fence]]:
         """Claim a slot for page ``u`` and publish it as FILLING (rule 1). The caller has the
@@ -179,6 +193,7 @@ class SlotPool:
                 s = self.table[u]
                 if pin:
                     self.pins[s] += 1
+                self._log("ReserveHit", u, s, int(pin))
                 return s, self._fence_for(s)
             s = self._take(protected)
             if s is None:
@@ -188,13 +203,15 @@ class SlotPool:
             self.owner[s], self.fence[s] = u, f
             self.pins[s] = 1 if pin else 0
             self.table[u] = s
+            self._log("Reserve", u, s, int(pin))
             self.tick += 1
             self.last_tick[s] = self.tick
             return s, f
 
-    def complete(self, s: int):
-        """The link worker issued (CUDA) or finished (CPU) the copy into slot ``s``."""
+    def complete(self, s: int, u: int = -1, wrote: bool = True):
+        """The link worker issued (CUDA) or finished (CPU) the copy of page ``u`` into slot ``s``."""
         with self.lock:
+            self._log("Complete", u, s, int(wrote))
             if self.state[s] == FILLING:
                 self.state[s] = READY
             if self.doomed[s] and self.pins[s] == 0:
@@ -207,7 +224,8 @@ class SlotPool:
                 return False
             if self.table.get(u) == s:
                 del self.table[u]
-            self._release(s)
+            self._log("Cancel", u, s)
+            self._release(s, log=False)
             fence.host.set()
             return True
 
@@ -219,6 +237,7 @@ class SlotPool:
                 if s < 0:
                     continue
                 self.pins[s] = max(self.pins[s] - 1, 0)
+                self._log("Unpin", -1, s)
                 self.last_tick[s] = self.tick
                 if use_event is not None:
                     self.last_use[s] = use_event
@@ -233,6 +252,7 @@ class SlotPool:
                 raise RuntimeError(f"layer {self.layer}: no T1 slot for a tail page; raise t1 capacity")
             self.state[s], self.owner[s], self.locked[s] = READY, u, True
             self.table[u] = s
+            self._log("AllocTail", u, s)
             self.tick += 1
             self.last_tick[s] = self.tick
             return s
@@ -242,6 +262,7 @@ class SlotPool:
             s = self.table.get(u)
             if s is not None:
                 self.locked[s] = False
+                self._log("Unlock", u, s)
 
     def drop(self, u: int):
         """The page is freed (its request finished). Its slot is retired once nobody reads it."""
@@ -249,6 +270,7 @@ class SlotPool:
             s = self.table.pop(u, None)
             if s is None:
                 return
+            self._log("Drop", u, s)
             self.locked[s] = False
             if self.state[s] == FILLING or self.pins[s] > 0:
                 self.doomed[s] = True

@@ -39,7 +39,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tierkv.datasets import load  # noqa: E402
-from tierkv.engine import EngineConfig, Request, serve  # noqa: E402
+from tierkv import trace  # noqa: E402
+from tierkv.engine import Engine, EngineConfig, Request  # noqa: E402
 from tierkv.runtime import register  # noqa: E402
 
 KEYS = ["score", "tok_per_s", "ttft_ms_p50", "ttft_ms_p99", "tpot_ms_p50", "tpot_ms_p99", "hit_rate",
@@ -73,6 +74,8 @@ def main(argv=None):
     ap.add_argument("--max-new-cap", type=int, default=0, help="cap generation length (0: official)")
     ap.add_argument("--cpu-link-GBps", type=float, default=0.0)
     ap.add_argument("--check", action="store_true", help="compare every page read with T2 (slow)")
+    ap.add_argument("--trace-check", action="store_true",
+                    help="log the first and last layer's protocol steps and replay them with TLC (PoolTrace.tla)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
 
@@ -104,9 +107,19 @@ def main(argv=None):
             cfg = EngineConfig(t1_pages=per_req * conc + G, mode=mode, budget=a.budget,
                                selector=sel if sel != "-" else "apf_v2", block_size=bs, max_batch=conc,
                                link_policy=link, window_kb=a.window_kb, prefix_sharing=share, check=a.check,
-                               cpu_link_GBps=a.cpu_link_GBps, t1_device=a.device)
+                               cpu_link_GBps=a.cpu_link_GBps, t1_device=a.device,
+                               trace_layers=(0, mc.num_hidden_layers - 1) if a.trace_check else ())
             t0 = time.perf_counter()
-            st = serve(model, cfg, reqs)
+            eng = Engine(model, cfg)
+            try:
+                st = eng.run(reqs)
+            finally:
+                eng.close()
+            if a.trace_check:
+                for l in cfg.trace_layers:
+                    v = trace.check(eng.tracer, l, cfg.t1_pages)
+                    st[f"trace_layer{l}"] = f"{v['verdict']} ({v['events']} events)"
+                    print(f"   trace layer {l}: {v['verdict']} ({v['events']} events)", flush=True)
             scores = [float(s.score(tok.decode(r.gen))) for s, r in zip(samples, reqs)]
             st["score"] = 100 * sum(scores) / len(scores)
             row = {"config": c, "concurrency": conc, "t1_pages": cfg.t1_pages, "elapsed_s": time.perf_counter() - t0,

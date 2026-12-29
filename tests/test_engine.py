@@ -51,6 +51,19 @@ class TestEngine(unittest.TestCase):
                 self.assertEqual(gens, self.refs, f"t1={t1} {kw}")
                 self.assertGreater(st["checks"], 0)
 
+    def test_chunked_prefill_matches_reference(self):
+        for chunk in (7, 16, 33, 0):
+            for reuse in (True, False):
+                gens, st = self.run_engine(prefill_chunk=chunk, prefix_reuse=reuse, t1_pages=16)
+                self.assertEqual(gens, self.refs, f"chunk={chunk} reuse={reuse}")
+
+    def test_prefix_reuse_skips_shared_tokens(self):
+        reqs = [Request(i, p, 16, arrival=0) for i, p in enumerate(self.prompts)]
+        serve(self.model, EngineConfig(t1_pages=24, max_batch=4, prefill_chunk=16), reqs)
+        self.assertEqual([r.st["reused_tokens"] for r in reqs], [0, 32, 32, 32])   # 2 shared blocks of 16
+        self.assertEqual(reqs[0].st["prefill_chunks"], 3)                          # 45 tokens in chunks of 16
+        self.assertEqual(reqs[2].st["prefill_chunks"], 1)                          # 40 tokens, 32 reused
+
     def test_prefix_sharing_shares_blocks(self):
         _, on = self.run_engine(prefix_sharing=True)
         _, off = self.run_engine(prefix_sharing=False)
@@ -71,12 +84,61 @@ class TestEngine(unittest.TestCase):
         """The bugs that break safety by themselves (model: BugPublishEarly, BugToctou, BugNoWait)."""
         for bug in ("publish_early", "toctou", "no_wait"):
             with self.assertRaisesRegex(AssertionError, "stale read", msg=bug):
-                self.run_engine(t1_pages=16, bugs=Bugs(**{bug: True}), cpu_link_GBps=0.02)
+                self.run_engine(t1_pages=16, bugs=Bugs(**{bug: True}), cpu_link_GBps=0.002)
 
     def test_correct_protocol_under_slow_link(self):
         gens, st = self.run_engine(t1_pages=16, cpu_link_GBps=0.02)
         self.assertEqual(gens, self.refs)
         self.assertGreater(st["evictions"], 0)
+
+
+def _have_tlc():
+    import shutil as _sh
+    from tierkv import trace
+    return _sh.which("java") is not None and os.path.exists(trace.JAR)
+
+
+@unittest.skipUnless(HAVE and _have_tlc(), "needs java and verification/tla2tools.jar (run verification/run_tlc.sh)")
+class TestTraceValidation(unittest.TestCase):
+    """The engine's own protocol log, replayed by TLC against verification/PoolTrace.tla."""
+
+    @classmethod
+    def setUpClass(cls):
+        register()
+        cls.model = tiny_model()
+        g = torch.Generator().manual_seed(1)
+        shared = torch.randint(0, 128, (1, 40), generator=g)
+        cls.prompts = [torch.cat([shared, torch.randint(0, 128, (1, n), generator=g)], 1) for n in (5, 23, 0, 60)]
+
+    def verdict(self, **kw):
+        from tierkv import trace
+        from tierkv.engine import Engine
+        reqs = [Request(i, p, 16, arrival=i) for i, p in enumerate(self.prompts)]
+        cfg = EngineConfig(**dict(dict(t1_pages=16, max_batch=4, trace_layers=(0,), prefill_chunk=16,
+                                       cpu_link_GBps=0.002), **kw))
+        eng = Engine(self.model, cfg)
+        try:
+            eng.run(reqs)
+        finally:
+            eng.close()
+        return trace.check(eng.tracer, 0, cfg.t1_pages)
+
+    def test_correct_protocol_is_accepted(self):
+        for mode in ("exact", "sparse"):
+            r = self.verdict(mode=mode, budget=0.3, selector="apf_v2v")
+            self.assertEqual(r["verdict"], "accepted", (mode, r))
+            self.assertGreater(r["events"], 500)
+
+    def test_unpinned_lookup_is_rejected(self):
+        r = self.verdict(bugs=Bugs(toctou=True))
+        self.assertEqual(r["verdict"], "rejected")
+        self.assertEqual(r["op"][0], "Lookup")
+
+    def test_unwaited_read_violates_no_stale_read(self):
+        for bug in ("no_wait", "publish_early"):
+            r = self.verdict(bugs=Bugs(**{bug: True}))
+            self.assertEqual(r["verdict"], "NoStaleRead violated", (bug, r))
+            self.assertEqual(r["op"][0], "Read")
 
 
 class TestPool(unittest.TestCase):
