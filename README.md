@@ -1,5 +1,22 @@
 # PACT-KV: Phase-Aware Cost-Optimal Tiering for LLM KV Cache
 
+## PACT-KV 2.0 (branch `Updates`)
+
+A verified, concurrent tiered KV cache. Many requests decode at once with most of their KV
+in host memory, sharing a small GPU page pool and the PCIe link. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+| | |
+|---|---|
+| **Runtime** (`tierkv/`) | A continuous-batching engine. It has head-granular paging; a shared GPU slot pool; a priority link scheduler with a bounded window; chunked prefill with prefix reuse; and refcounted prefix sharing in host memory. |
+| **Selection** | APF v2 / v2v predicts each layer's query one layer early to prefetch its pages, then checks the prediction with the real query. |
+| **Verification** (`verification/`) | TLA+ models of the page protocol (five rules, each shown necessary by a counterexample) and of the link queue (liveness). Each run's own log is trace-checked with TLC. |
+| **Evidence so far** | CPU runs in `results/tierkv_*.md`. GPU stages: `scripts/run_lab_gpu.sh`. |
+
+The rest of this README describes PACT-KV 1.0, as published at ICDCIT.
+
+---
+
 An OS-inspired tiered memory manager for the LLM KV cache. KV blocks are placed and migrated between GPU VRAM (**T1**) and CPU DRAM (**T2**) using a hardware-measured cost signal — **Amortized Offcore Latency (AOL)** — instead of recency.
 
 The work is evaluated on two tracks:

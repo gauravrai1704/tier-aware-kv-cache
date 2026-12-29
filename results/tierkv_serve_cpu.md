@@ -42,3 +42,24 @@ What it found that needs engineering before the GPU run:
   running request's next token. That's the known prefill/decode interference that chunked
   prefill solves in vLLM and Sarathi. On a GPU it will also dominate tail latency unless the
   engine splits prefill into chunks interleaved with decode steps.
+
+## Chunked prefill (CPU)
+
+Qwen2.5-0.5B, 8 RULER requests (niah_single_1, niah_multikey_2, vt, fwe; 2 each, about 4K
+tokens), `sparse:apf_v2v:priority`. Whole-prompt prefill (`--prefill-chunk 0`) compared with
+512-token chunks, with a decode step for the running requests between chunks.
+
+| Prefill | c | Score | TPOT p50 (ms) | TPOT p99 (ms) | TTFT p50 (s) |
+|---|---|---|---|---|---|
+| whole prompt | 4 | 78.3 | 5,639 | 7,339 | 68.2 |
+| 512-token chunks | 4 | 78.3 | 1,549 | 2,366 | 72.8 |
+| whole prompt | 8 | 78.3 | 8,084 | 12,297 | 77.9 |
+| 512-token chunks | 8 | 78.3 | 1,925 | 2,472 | 70.0 |
+
+- **Decode latency:** chunking cuts p99 decode latency 3.1× at c=4 and 5.0× at c=8, with
+  identical scores.
+- **Time to first token:** within ±7% either way. Chunking does not change how much prefill
+  work there is.
+- **Caveat:** CPU timings. Absolute numbers are not GPU numbers; the ratio is the point.
+
+Raw data: `tierkv_prefill_whole_cpu.json`, `tierkv_prefill_chunk512_cpu.json`.

@@ -1,0 +1,209 @@
+{
+ "args": {
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "device": "cpu",
+  "dtype": "float32",
+  "dataset": [
+   "ruler:/tmp/claude-0/s/894820376701/scratchpad/ext/ruler_q05:niah_single_1",
+   "ruler:/tmp/claude-0/s/894820376701/scratchpad/ext/ruler_q05:niah_multikey_2",
+   "ruler:/tmp/claude-0/s/894820376701/scratchpad/ext/ruler_q05:vt",
+   "ruler:/tmp/claude-0/s/894820376701/scratchpad/ext/ruler_q05:fwe"
+  ],
+  "samples": 2,
+  "repeat": 1,
+  "concurrency": [
+   4,
+   8
+  ],
+  "configs": [
+   "sparse:apf_v2v:priority"
+  ],
+  "budget": 0.05,
+  "t1_frac": 0.06,
+  "block_size": 16,
+  "window_kb": 4096,
+  "prefill_chunk": 512,
+  "no_prefix_reuse": false,
+  "max_new_cap": 0,
+  "cpu_link_GBps": 0.0,
+  "check": false,
+  "trace_check": false,
+  "out": "/tmp/claude-0/s/894820376701/scratchpad/tk/serve_chunk512.json"
+ },
+ "rows": [
+  {
+   "config": "sparse:apf_v2v:priority",
+   "concurrency": 4,
+   "t1_pages": 138,
+   "elapsed_s": 132.42517856899985,
+   "emulated_link_GBps": 0.0,
+   "requests": 8,
+   "tokens": 90,
+   "wall_s": 132.34033852300036,
+   "tok_per_s": 0.6800647557989907,
+   "hit_rate": 0.9795078676942839,
+   "demand_per_token": 12.451219512195122,
+   "bypass_per_token": 0.0,
+   "late_per_token": 7.317073170731708,
+   "wait_ms_per_token": 0.8056860367393777,
+   "prefetch_precision": 0.7626595306710581,
+   "prefetch_wasted": 1153,
+   "shared_blocks": 34,
+   "ttft_ms_p50": 72835.69161800006,
+   "ttft_ms_p99": 129301.03833400017,
+   "prefill_ms_p50": 16739.490471999943,
+   "tpot_ms_p50": 1548.8245572857002,
+   "tpot_ms_p99": 2366.174457399999,
+   "evictions": 0,
+   "checks": 0,
+   "host_syncs_per_token": 20.926829268292682,
+   "link_demand_jobs": 1021,
+   "link_prefetch_jobs": 4858,
+   "link_demand_MB": 7.9765625,
+   "link_prefetch_MB": 37.953125,
+   "link_demand_queue_us": 87.72927620123284,
+   "link_prefetch_queue_us": 541.0409378328976,
+   "link_escalated": 0,
+   "link_dropped": 0,
+   "link_throttle_ms": 0.0,
+   "score": 78.33333333333333,
+   "per_request": [
+    {
+     "task": "niah_single_1",
+     "index": 0,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "niah_single_1",
+     "index": 1,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "niah_multikey_2",
+     "index": 0,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "niah_multikey_2",
+     "index": 1,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "vt",
+     "index": 0,
+     "score": 1.0,
+     "tokens": 14
+    },
+    {
+     "task": "vt",
+     "index": 1,
+     "score": 0.6,
+     "tokens": 15
+    },
+    {
+     "task": "fwe",
+     "index": 0,
+     "score": 0.3333333333333333,
+     "tokens": 12
+    },
+    {
+     "task": "fwe",
+     "index": 1,
+     "score": 0.3333333333333333,
+     "tokens": 14
+    }
+   ]
+  },
+  {
+   "config": "sparse:apf_v2v:priority",
+   "concurrency": 8,
+   "t1_pages": 274,
+   "elapsed_s": 136.4149936660001,
+   "emulated_link_GBps": 0.0,
+   "requests": 8,
+   "tokens": 90,
+   "wall_s": 136.32688039899995,
+   "tok_per_s": 0.6601779468332953,
+   "hit_rate": 0.9795078676942839,
+   "demand_per_token": 12.451219512195122,
+   "bypass_per_token": 0.0,
+   "late_per_token": 7.2926829268292686,
+   "wait_ms_per_token": 0.7971270485663032,
+   "prefetch_precision": 0.7626595306710581,
+   "prefetch_wasted": 1153,
+   "shared_blocks": 34,
+   "ttft_ms_p50": 70046.333838,
+   "ttft_ms_p99": 133184.46518400015,
+   "prefill_ms_p50": 18865.743554000346,
+   "tpot_ms_p50": 1924.5984294285724,
+   "tpot_ms_p99": 2471.902421307697,
+   "evictions": 0,
+   "checks": 0,
+   "host_syncs_per_token": 20.926829268292682,
+   "link_demand_jobs": 1021,
+   "link_prefetch_jobs": 4858,
+   "link_demand_MB": 7.9765625,
+   "link_prefetch_MB": 37.953125,
+   "link_demand_queue_us": 82.95287462277973,
+   "link_prefetch_queue_us": 514.9171272141282,
+   "link_escalated": 0,
+   "link_dropped": 0,
+   "link_throttle_ms": 0.0,
+   "score": 78.33333333333333,
+   "per_request": [
+    {
+     "task": "niah_single_1",
+     "index": 0,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "niah_single_1",
+     "index": 1,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "niah_multikey_2",
+     "index": 0,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "niah_multikey_2",
+     "index": 1,
+     "score": 1.0,
+     "tokens": 8
+    },
+    {
+     "task": "vt",
+     "index": 0,
+     "score": 1.0,
+     "tokens": 14
+    },
+    {
+     "task": "vt",
+     "index": 1,
+     "score": 0.6,
+     "tokens": 15
+    },
+    {
+     "task": "fwe",
+     "index": 0,
+     "score": 0.3333333333333333,
+     "tokens": 12
+    },
+    {
+     "task": "fwe",
+     "index": 1,
+     "score": 0.3333333333333333,
+     "tokens": 14
+    }
+   ]
+  }
+ ]
+}
